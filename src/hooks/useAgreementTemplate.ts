@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { useRegion } from '@/contexts/RegionContext';
 import { AGREEMENT_TYPE } from '@/lib/agreement-template';
+import { normalizeRegionAgainstAllowList } from '@/lib/regional-document-isolation';
 
 export interface ActiveAgreementTemplate {
   id: string;
@@ -21,12 +22,12 @@ export interface PlatformEntityInfo {
 
 /**
  * Loads the currently ACTIVE agreement template for the caller's region plus
- * the regional platform entity details. Nothing about the agreement body is
- * hard-coded in the app — admins publish it from the agreement editor.
+ * the regional platform entity details. Works dynamically with built-in and
+ * Region Builder regions and fails closed when the region is unresolved.
  */
 export const useAgreementTemplate = (agreementType: string = AGREEMENT_TYPE) => {
-  const { country } = useRegion();
-  const region = country === 'Nigeria' ? 'Nigeria' : 'USA';
+  const { country, availableRegions } = useRegion();
+  const region = normalizeRegionAgainstAllowList(country, availableRegions) ?? '';
   const [template, setTemplate] = useState<ActiveAgreementTemplate | null>(null);
   const [entity, setEntity] = useState<PlatformEntityInfo | null>(null);
   const [loading, setLoading] = useState(true);
@@ -34,6 +35,15 @@ export const useAgreementTemplate = (agreementType: string = AGREEMENT_TYPE) => 
 
   useEffect(() => {
     let cancelled = false;
+    setTemplate(null);
+    setEntity(null);
+
+    if (!region) {
+      setLoading(false);
+      setError('Unable to determine your operating region.');
+      return;
+    }
+
     setLoading(true);
     setError(null);
 

@@ -20,6 +20,8 @@ import { FileText, Shield, ExternalLink, Check, Loader2 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { format } from 'date-fns';
 
+import { normalizeRegionAgainstAllowList } from '@/lib/regional-document-isolation';
+
 interface PolicyAcceptanceCheckboxProps {
   onAcceptanceChange?: (accepted: { terms: boolean; privacy: boolean }) => void;
   required?: boolean;
@@ -32,10 +34,10 @@ export function PolicyAcceptanceCheckbox({
   showVersion = true 
 }: PolicyAcceptanceCheckboxProps) {
   const { user } = useAuth();
-  const { country } = useRegion();
-  const region = country === 'USA' ? 'USA' : 'Nigeria';
+  const { country, availableRegions } = useRegion();
+  const region = normalizeRegionAgainstAllowList(country, availableRegions) ?? '';
   
-  const { getActivePolicy } = usePolicyVersions();
+  const { getActivePolicy } = usePolicyVersions(region || undefined);
   const { acceptances, hasAcceptedPolicy, acceptPolicy, loading: acceptanceLoading } = usePolicyAcceptance(user?.id);
   
   const [termsAccepted, setTermsAccepted] = useState(false);
@@ -43,8 +45,8 @@ export function PolicyAcceptanceCheckbox({
   const [viewingPolicy, setViewingPolicy] = useState<'terms' | 'privacy' | null>(null);
   const [accepting, setAccepting] = useState(false);
 
-  const activeTerms = getActivePolicy('terms', region);
-  const activePrivacy = getActivePolicy('privacy', region);
+  const activeTerms = region ? getActivePolicy('terms', region) : undefined;
+  const activePrivacy = region ? getActivePolicy('privacy', region) : undefined;
 
   // Check if user has already accepted current versions
   useEffect(() => {
@@ -64,7 +66,7 @@ export function PolicyAcceptanceCheckbox({
 
   const handleAcceptPolicy = async (type: 'terms' | 'privacy') => {
     const policy = type === 'terms' ? activeTerms : activePrivacy;
-    if (!policy || !user) return;
+    if (!policy || !user || !region) return;
 
     setAccepting(true);
     try {

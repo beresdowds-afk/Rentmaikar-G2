@@ -71,8 +71,8 @@ const emptyForm = (region: AgreementRegion) => ({
 });
 
 export function LegalAgreementTemplateManagement() {
-  const { country } = useRegion();
-  const defaultRegion: AgreementRegion = country === 'Nigeria' ? 'Nigeria' : 'USA';
+  const { country, availableRegions } = useRegion();
+  const defaultRegion: AgreementRegion = country || availableRegions[0]?.value || 'USA';
   const [templates, setTemplates] = useState<LegalAgreementTemplate[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -211,8 +211,11 @@ export function LegalAgreementTemplateManagement() {
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All regions</SelectItem>
-                <SelectItem value="USA">USA</SelectItem>
-                <SelectItem value="Nigeria">Nigeria</SelectItem>
+                {availableRegions.map((reg) => (
+                  <SelectItem key={reg.value} value={reg.value}>
+                    {reg.label}
+                  </SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </div>
@@ -296,8 +299,11 @@ export function LegalAgreementTemplateManagement() {
               <Select value={form.region} onValueChange={(value) => setForm((current) => ({ ...current, region: value as AgreementRegion }))}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="USA">USA</SelectItem>
-                  <SelectItem value="Nigeria">Nigeria</SelectItem>
+                  {availableRegions.map((reg) => (
+                    <SelectItem key={reg.value} value={reg.value}>
+                      {reg.label}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </div>

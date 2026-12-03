@@ -53,8 +53,8 @@ interface LegalAgreementTemplate {
  * Service Disruption and Call-In terms into Driver and Owner onboarding wizards.
  */
 export default function AdminLegalTemplatePreviewPage() {
-  const { country } = useRegion();
-  const [region, setRegion] = useState<AgreementRegion>(country === 'Nigeria' ? 'Nigeria' : 'USA');
+  const { country, availableRegions } = useRegion();
+  const [region, setRegion] = useState<AgreementRegion>(country || availableRegions[0]?.value || 'USA');
   const [template, setTemplate] = useState<LegalAgreementTemplate | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -153,8 +153,11 @@ export default function AdminLegalTemplatePreviewPage() {
           <Select value={region} onValueChange={(v) => setRegion(v as AgreementRegion)}>
             <SelectTrigger className="w-full sm:w-44"><SelectValue /></SelectTrigger>
             <SelectContent>
-              <SelectItem value="USA">USA</SelectItem>
-              <SelectItem value="Nigeria">Nigeria</SelectItem>
+              {availableRegions.map((reg) => (
+                <SelectItem key={reg.value} value={reg.value}>
+                  {reg.label}
+                </SelectItem>
+              ))}
             </SelectContent>
           </Select>
         </div>

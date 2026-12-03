@@ -24,15 +24,42 @@ function relativeTime(ts: number | null): string {
 }
 
 const RegionSwitcher = () => {
-  const { country, setCountry, availableRegions, regionsLoading, regionSync, refreshRegions } =
-    useRegion();
+  const {
+    country,
+    setCountry,
+    authorizedRegions,
+    canSwitchRegion,
+    isRegionLocked,
+    regionsLoading,
+    regionSync,
+    refreshRegions,
+  } = useRegion();
 
   const currentRegion =
-    availableRegions.find((r) => r.value === country) ?? availableRegions[0];
+    authorizedRegions.find((r) => r.value === country) ?? authorizedRegions[0] ?? null;
 
   // Offline wins over "stale": it explains *why* the list may be behind.
   const showOffline = regionSync.offline;
   const showStale = !showOffline && regionSync.stale && regionSync.source !== "live";
+
+  // Locked authenticated users (drivers, owners, fleet operators, customers,
+  // regional support staff) must never see a switcher or foreign-region options.
+  if (isRegionLocked || !canSwitchRegion) {
+    if (!currentRegion && !country) return null;
+    return (
+      <div
+        data-testid="region-locked-badge"
+        className="inline-flex items-center gap-2 px-2.5 py-1.5 text-sm text-muted-foreground select-none"
+        aria-label={`Operating region: ${currentRegion?.label ?? country}`}
+      >
+        <Globe className="w-4 h-4" />
+        <span className="hidden sm:inline">
+          {currentRegion?.flag} {currentRegion?.label ?? country}
+        </span>
+        <span className="sm:hidden">{currentRegion?.flag ?? country}</span>
+      </div>
+    );
+  }
 
   return (
     <DropdownMenu>
@@ -49,7 +76,7 @@ const RegionSwitcher = () => {
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="max-h-96 w-64 overflow-y-auto">
-        {availableRegions.map((region) => (
+        {authorizedRegions.map((region) => (
           <DropdownMenuItem
             key={region.value}
             onClick={() => setCountry(region.value)}

@@ -111,11 +111,14 @@ export function TraccarCredentialsPanel() {
     }
     setSaving(true);
     try {
-      const { error } = await supabase.rpc("provider_write_credentials" as never, {
-        _provider: "traccar",
-        _values: payload,
-        _notes: "Updated from Traccar credentials settings",
-      } as never);
+      const { error } = await supabase.functions.invoke("admin-financials", {
+        body: {
+          action: "write_provider_credentials",
+          provider: "traccar",
+          values: payload,
+          notes: "Updated from Traccar credentials settings",
+        },
+      });
       if (error) throw error;
       toast.success("Traccar credentials saved securely — verifying…");
       setValues({});

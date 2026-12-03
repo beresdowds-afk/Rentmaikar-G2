@@ -35,12 +35,38 @@ export const KNOWN_REGIONAL_PLATFORMS: Record<string, { platforms: string[]; pos
   egypt: { platforms: ["inDrive", "Uber", "DiDi"], postalLabel: "Postal code", flag: "🇪🇬" },
 };
 
-export async function resolveRegionQualification(regionName: string): Promise<RegionQualificationData> {
+// Region-partitioned cache prevents cross-region leakage between sequential requests.
+const regionQualificationCache = new Map<string, RegionQualificationData>();
+
+export function clearRegionQualificationCache(): void {
+  regionQualificationCache.clear();
+}
+
+export async function resolveRegionQualification(
+  regionName: string,
+  options?: { authorizedRegion?: string | null },
+): Promise<RegionQualificationData> {
   const cleanKey = (regionName || "").toLowerCase().replace(/[^a-z]/g, "");
+
+  if (options?.authorizedRegion) {
+    const authClean = options.authorizedRegion.toLowerCase().replace(/[^a-z]/g, "");
+    if (authClean && cleanKey && authClean !== cleanKey) {
+      throw new Error("Cross-region AI qualification lookup is not permitted");
+    }
+  }
+
+  if (!cleanKey) {
+    throw new Error("A valid operating region is required");
+  }
+
+  const cached = regionQualificationCache.get(cleanKey);
+  if (cached) {
+    return { ...cached };
+  }
 
   // Check built-in overrides for USA and Nigeria strictly
   if (cleanKey === "usa" || cleanKey === "unitedstates" || cleanKey === "us") {
-    return {
+    const result: RegionQualificationData = {
       region: "USA",
       countryCode: "US",
       flag: "🇺🇸",
@@ -50,10 +76,12 @@ export async function resolveRegionQualification(regionName: string): Promise<Re
       driverPlatformLabel: "Rideshare platform registration page (Uber / Lyft)",
       source: "preconfigured",
     };
+    regionQualificationCache.set(cleanKey, result);
+    return { ...result };
   }
 
   if (cleanKey === "nigeria" || cleanKey === "ng") {
-    return {
+    const result: RegionQualificationData = {
       region: "Nigeria",
       countryCode: "NG",
       flag: "🇳🇬",
@@ -63,6 +91,8 @@ export async function resolveRegionQualification(regionName: string): Promise<Re
       driverPlatformLabel: "Rideshare platform registration page (Bolt / inDrive)",
       source: "preconfigured",
     };
+    regionQualificationCache.set(cleanKey, result);
+    return { ...result };
   }
 
   // Attempt Google Gemini AI search with Grounding if API key is present
@@ -79,8 +109,9 @@ export async function resolveRegionQualification(regionName: string): Promise<Re
       });
 
       const prompt = `You are a rideshare regulatory and platform research expert.
-Query: Identify the top 2-3 most dominant rideshare platforms (e.g. Uber, Bolt, Lyft, inDrive, Yango, DiDi, Careem, Grab, Ola, FreeNow) operating in the region/country: "${regionName}".
-Also determine the standard postal/zip code format name used in that region (e.g. "Zip code", "Postcode", "Postal code", "PIN code", "CEP").
+Query: Identify the top 2-3 most dominant rideshare platforms operating EXCLUSIVELY in the region/country: "${regionName}".
+Do NOT reference, compare, or include laws, currencies, or platforms from any other country or region.
+Also determine the standard postal/zip code format name used in "${regionName}".
 
 Output MUST be a JSON object with this exact structure, with NO markdown fences:
 {
@@ -88,7 +119,7 @@ Output MUST be a JSON object with this exact structure, with NO markdown fences:
   "ridesharePlatforms": ["Platform1", "Platform2"],
   "postalCodeLabel": "Postal format name",
   "inspectionDetails": "inspection description or name",
-  "summary": "one sentence explaining rideshare market in ${regionName}"
+  "summary": "one sentence explaining rideshare market in ${regionName} only"
 }`;
 
       const response = await ai.models.generateContent({
@@ -109,15 +140,17 @@ Output MUST be a JSON object with this exact structure, with NO markdown fences:
       if (Array.isArray(parsed.ridesharePlatforms) && parsed.ridesharePlatforms.length > 0) {
         const platforms = parsed.ridesharePlatforms.slice(0, 3);
         const platformString = platforms.join(" / ");
-        return {
+        const result: RegionQualificationData = {
           region: parsed.region || regionName,
           ridesharePlatforms: platforms,
-          postalCodeLabel: parsed.postalCodeLabel || "Postal code / Zip",
+          postalCodeLabel: parsed.postalCodeLabel || "Postal code",
           ownerInspectionLabel: `Rideshare inspections (${platformString})`,
           driverPlatformLabel: `Rideshare platform registration page (${platformString})`,
           additionalNotes: parsed.summary ? [parsed.summary] : undefined,
           source: "ai_search",
         };
+        regionQualificationCache.set(cleanKey, result);
+        return { ...result };
       }
     } catch (aiError) {
       console.warn(`[geminiRegionHandler] Gemini AI search failed for region "${regionName}":`, aiError);
@@ -128,7 +161,7 @@ Output MUST be a JSON object with this exact structure, with NO markdown fences:
   const match = KNOWN_REGIONAL_PLATFORMS[cleanKey];
   if (match) {
     const platformString = match.platforms.join(" / ");
-    return {
+    const result: RegionQualificationData = {
       region: regionName,
       flag: match.flag,
       ridesharePlatforms: match.platforms,
@@ -137,15 +170,19 @@ Output MUST be a JSON object with this exact structure, with NO markdown fences:
       driverPlatformLabel: `Rideshare platform registration page (${platformString})`,
       source: "fallback",
     };
+    regionQualificationCache.set(cleanKey, result);
+    return { ...result };
   }
 
-  // Generic fallback for any other unlisted region
-  return {
+  // Generic fallback strictly scoped to the requested region
+  const fallbackResult: RegionQualificationData = {
     region: regionName,
     ridesharePlatforms: ["Uber", "Bolt"],
-    postalCodeLabel: "Postal / Zip code",
-    ownerInspectionLabel: `Rideshare inspections (Uber / Bolt / Local App)`,
-    driverPlatformLabel: `Rideshare platform registration page (Local rideshare account)`,
+    postalCodeLabel: "Postal code",
+    ownerInspectionLabel: `Rideshare inspections (${regionName} approved platforms)`,
+    driverPlatformLabel: `Rideshare platform registration page (${regionName} rideshare account)`,
     source: "fallback",
   };
+  regionQualificationCache.set(cleanKey, fallbackResult);
+  return { ...fallbackResult };
 }

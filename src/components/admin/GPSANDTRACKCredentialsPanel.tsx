@@ -97,11 +97,14 @@ export default function GPSANDTRACKCredentialsPanel({ onStatusChange }: { onStat
     try {
       const values: Record<string, string> = { username: username.trim(), password: password.trim() };
       if (baseUrl.trim()) values.base_url = baseUrl.trim().replace(/\/$/, "");
-      const { error } = await supabase.rpc("provider_write_credentials" as never, {
-        _provider: "sarekon",
-        _values: values,
-        _notes: "GPSANDTRACK credentials saved from the admin panel",
-      } as never);
+      const { error } = await supabase.functions.invoke("admin-financials", {
+        body: {
+          action: "write_provider_credentials",
+          provider: "sarekon",
+          values,
+          notes: "GPSANDTRACK credentials saved from the admin panel",
+        },
+      });
       if (error) throw error;
       setPassword("");
       toast.success("Credentials stored securely — testing the session…");
@@ -121,10 +124,13 @@ export default function GPSANDTRACKCredentialsPanel({ onStatusChange }: { onStat
     if (!window.confirm("Reset GPSANDTRACK credentials? All stored values are deleted and the integration falls back to deployed secrets until you save new ones.")) return;
     setSaving(true);
     try {
-      const { error } = await supabase.rpc("provider_revoke_credentials" as never, {
-        _provider: "sarekon",
-        _notes: "GPSANDTRACK credentials reset from the admin panel",
-      } as never);
+      const { error } = await supabase.functions.invoke("admin-financials", {
+        body: {
+          action: "revoke_provider_credentials",
+          provider: "sarekon",
+          notes: "GPSANDTRACK credentials reset from the admin panel",
+        },
+      });
       if (error) throw error;
       setUsername("");
       setPassword("");

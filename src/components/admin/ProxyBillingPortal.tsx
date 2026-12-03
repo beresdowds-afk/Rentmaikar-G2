@@ -49,7 +49,9 @@ export function ProxyBillingPortal() {
 
   const revoke = async () => {
     if (!selected) return;
-    const { error } = await supabase.rpc("admin_revoke_proxy_billing" as any, { _proxy_id: selected.id, _reason: revokeReason });
+    const { error } = await supabase.functions.invoke("admin-financials", {
+      body: { action: "revoke_proxy_billing", proxy_id: selected.id, reason: revokeReason },
+    });
     if (error) return toast.error(error.message);
     toast.success("Proxy revoked");
     setSelected(null); setRevokeReason(""); load();
@@ -57,8 +59,13 @@ export function ProxyBillingPortal() {
 
   const review = async (decision: "approved" | "rejected") => {
     if (!selected) return;
-    const { error } = await supabase.rpc("admin_review_proxy_billing" as any, {
-      _proxy_id: selected.id, _decision: decision, _notes: reviewNotes || null,
+    const { error } = await supabase.functions.invoke("admin-financials", {
+      body: {
+        action: "review_proxy_billing",
+        proxy_id: selected.id,
+        decision,
+        notes: reviewNotes || null,
+      },
     });
     if (error) return toast.error(error.message);
     toast.success(decision === "approved" ? "Proxy approved" : "Proxy rejected");

@@ -168,7 +168,7 @@ class PaymentService {
     };
   }
 
-  private async getPayPalAccessToken(): Promise<string> {
+  public async getPayPalAccessToken(): Promise<string> {
     const config = this.getPayPalConfig();
 
     if (!config.isConfigured) {
@@ -255,7 +255,10 @@ class PaymentService {
   // PayPal Order Creation
   // ---------------------------------------------------------------------------
 
-  async createPayPalOrder(params: CreateOrderParams) {
+  async createPayPalOrder(
+    params: CreateOrderParams,
+    opts?: { idempotency_key?: string | null },
+  ) {
     const amountVal = Number(params.amount);
     const purpose = normalizePaymentPurpose(params.purpose);
 
@@ -263,9 +266,34 @@ class PaymentService {
       throw new Error("Payment amount must be greater than 0");
     }
 
+    const pool = getDbPool();
+    const idemKey = opts?.idempotency_key ? String(opts.idempotency_key).trim() : "";
+    if (idemKey) {
+      const existing = await pool.query(
+        `SELECT p.id AS payment_id, p.transaction_id AS order_id, p.status, pt.raw_order_response
+         FROM public.payments p
+         LEFT JOIN public.paypal_transactions pt ON pt.payment_id = p.id
+         WHERE p.idempotency_key = $1
+         LIMIT 1`,
+        [idemKey],
+      );
+      if (existing.rows[0]?.order_id) {
+        const raw = existing.rows[0].raw_order_response || {};
+        const links = Array.isArray(raw?.links) ? raw.links : [];
+        const approveUrl = links.find((l: any) => l?.rel === "approve")?.href;
+        return {
+          order_id: existing.rows[0].order_id,
+          payment_id: existing.rows[0].payment_id,
+          status: existing.rows[0].status,
+          links,
+          approve_url: approveUrl,
+          duplicate: true,
+        };
+      }
+    }
+
     const token = await this.getPayPalAccessToken();
     const config = this.getPayPalConfig();
-    const pool = getDbPool();
 
     const orderPayload = {
       intent: "CAPTURE",
@@ -293,7 +321,7 @@ class PaymentService {
       headers: {
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
-        "PayPal-Request-Id": `req_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
+        "PayPal-Request-Id": idemKey ? idemKey.slice(0, 108) : `req_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
       },
       body: JSON.stringify(orderPayload),
     });
@@ -306,28 +334,51 @@ class PaymentService {
 
     const paypalOrder = await res.json();
     const orderId = paypalOrder.id;
+    const approveUrl = Array.isArray(paypalOrder.links)
+      ? paypalOrder.links.find((l: any) => l?.rel === "approve")?.href
+      : undefined;
 
     // 1. Insert into public.payments using pool
     let paymentId: string | null = null;
     try {
       const pRes = await pool.query(
-        `INSERT INTO public.payments (
-          amount, currency, payment_method, status, driver_id, owner_id, rental_id, vehicle_id, purpose, payment_frequency, transaction_id
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-        RETURNING id`,
-        [
-          amountVal,
-          "USD",
-          "paypal",
-          "pending",
-          params.driver_id || null,
-          params.owner_id || null,
-          params.rental_id || null,
-          params.vehicle_id || null,
-          purpose,
-          params.payment_frequency || "weekly",
-          orderId,
-        ]
+        idemKey
+          ? `INSERT INTO public.payments (
+              amount, currency, payment_method, status, driver_id, owner_id, rental_id, vehicle_id, purpose, payment_frequency, transaction_id, idempotency_key
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            RETURNING id`
+          : `INSERT INTO public.payments (
+              amount, currency, payment_method, status, driver_id, owner_id, rental_id, vehicle_id, purpose, payment_frequency, transaction_id
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            RETURNING id`,
+        idemKey
+          ? [
+              amountVal,
+              "USD",
+              "paypal",
+              "pending",
+              params.driver_id || null,
+              params.owner_id || null,
+              params.rental_id || null,
+              params.vehicle_id || null,
+              purpose,
+              params.payment_frequency || "weekly",
+              orderId,
+              idemKey,
+            ]
+          : [
+              amountVal,
+              "USD",
+              "paypal",
+              "pending",
+              params.driver_id || null,
+              params.owner_id || null,
+              params.rental_id || null,
+              params.vehicle_id || null,
+              purpose,
+              params.payment_frequency || "weekly",
+              orderId,
+            ]
       );
       paymentId = pRes.rows[0]?.id || null;
     } catch (e: any) {
@@ -363,6 +414,7 @@ class PaymentService {
       payment_id: paymentId,
       status: paypalOrder.status,
       links: paypalOrder.links,
+      approve_url: approveUrl,
     };
   }
 
@@ -500,54 +552,65 @@ class PaymentService {
     };
   }
 
-  async createPaystackTransaction(params: PaystackInitParams) {
-  const config = this.getPaystackConfig();
+  async createPaystackTransaction(
+    params: PaystackInitParams,
+    opts?: { idempotency_key?: string | null },
+  ) {
+    const config = this.getPaystackConfig();
+    if (!config.secretKey) {
+      throw new Error("Paystack is not configured: PAYSTACK_SECRET_KEY is required");
+    }
 
-  if (!config.secretKey) {
-    throw new Error(
-      "Paystack is not configured: PAYSTACK_SECRET_KEY is required"
-    );
-  }
+    const purpose = normalizePaymentPurpose(params.purpose);
+    const amountVal = Number(params.amount);
+    if (!Number.isFinite(amountVal) || amountVal <= 0) {
+      throw new Error("Payment amount must be greater than 0");
+    }
 
-  const amountVal = Number(params.amount);
-  const purpose = normalizePaymentPurpose(params.purpose);
+    const email = (params.email || "").trim();
+    if (!email) {
+      throw new Error("Customer email is required for Paystack transaction");
+    }
 
-  if (!Number.isFinite(amountVal) || amountVal <= 0) {
-    throw new Error("Payment amount must be greater than 0");
-  }
+    const currency = (params.currency || "NGN").toUpperCase();
+    const pool = getDbPool();
+    const idemKey = opts?.idempotency_key ? String(opts.idempotency_key).trim() : "";
 
-  const email = (params.email || "").trim();
+    if (idemKey) {
+      const existing = await pool.query(
+        `SELECT pt.reference, pt.access_code, pt.authorization_url, p.id AS payment_id
+         FROM public.payments p
+         JOIN public.paystack_transactions pt ON pt.payment_id = p.id
+         WHERE p.idempotency_key = $1
+         LIMIT 1`,
+        [idemKey],
+      );
+      if (existing.rows[0]?.reference) {
+        return {
+          authorization_url: existing.rows[0].authorization_url,
+          access_code: existing.rows[0].access_code,
+          reference: existing.rows[0].reference,
+          payment_id: existing.rows[0].payment_id,
+          duplicate: true,
+        };
+      }
+    }
 
-  if (!email) {
-    throw new Error(
-      "Customer email is required for Paystack transaction"
-    );
-  }
+    const reference = `rm_pstk_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
 
-  const currency =
-    (params.currency || "NGN").toUpperCase();
-
-  const reference =
-    `rm_pstk_${Date.now()}_${Math.random()
-      .toString(36)
-      .substring(2, 8)}`;
-
-  const res = await fetch(
-    "https://api.paystack.co/transaction/initialize",
-    {
+    const res = await fetch("https://api.paystack.co/transaction/initialize", {
       method: "POST",
       headers: {
         Authorization: `Bearer ${config.secretKey}`,
         "Content-Type": "application/json",
+        ...(idemKey ? { "Idempotency-Key": idemKey } : {}),
       },
       body: JSON.stringify({
         email,
         amount: Math.round(amountVal * 100),
         currency,
         reference,
-        callback_url:
-          params.callback_url ||
-          "https://rentmaikar.com/payment-success",
+        callback_url: params.callback_url || "https://rentmaikar.com/payment-success",
         metadata: {
           ...params.metadata,
           rental_id: params.rental_id,
@@ -556,124 +619,94 @@ class PaymentService {
           owner_id: params.owner_id,
         },
       }),
+    });
+
+    const payload = await res.json().catch(() => null);
+    if (!res.ok) {
+      throw new Error(
+        `Paystack transaction initialization failed [${res.status}]: ${payload?.message || "Paystack rejected the request"}`
+      );
     }
-  );
 
-  const payload = await res
-    .json()
-    .catch(() => null);
+    if (payload?.status !== true || !payload?.data?.authorization_url || !payload?.data?.access_code) {
+      throw new Error("Paystack transaction initialization returned invalid checkout credentials");
+    }
 
-  if (!res.ok) {
-    throw new Error(
-      `Paystack transaction initialization failed [${res.status}]: ${
-        payload?.message ||
-        "Paystack rejected the request"
-      }`
-    );
+    let paymentId: string | null = null;
+    try {
+      const pRes = await pool.query(
+        idemKey
+          ? `INSERT INTO public.payments (
+              amount, currency, payment_method, status, driver_id, owner_id, rental_id, vehicle_id, purpose, transaction_id, idempotency_key
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            RETURNING id`
+          : `INSERT INTO public.payments (
+              amount, currency, payment_method, status, driver_id, owner_id, rental_id, vehicle_id, purpose, transaction_id
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            RETURNING id`,
+        idemKey
+          ? [
+              amountVal,
+              currency,
+              "paystack",
+              "pending",
+              params.driver_id || null,
+              params.owner_id || null,
+              params.rental_id || null,
+              params.vehicle_id || null,
+              purpose,
+              reference,
+              idemKey,
+            ]
+          : [
+              amountVal,
+              currency,
+              "paystack",
+              "pending",
+              params.driver_id || null,
+              params.owner_id || null,
+              params.rental_id || null,
+              params.vehicle_id || null,
+              purpose,
+              reference,
+            ]
+      );
+      paymentId = pRes.rows[0]?.id || null;
+    } catch (e: any) {
+      console.error("[Paystack Service] Error recording payment row:", e.message);
+      throw new Error(`Failed to create payment record: ${e.message}`);
+    }
+
+    try {
+      await pool.query(
+        `INSERT INTO public.paystack_transactions (
+          reference, access_code, authorization_url, amount, currency, status, payment_id, driver_id, rental_id, vehicle_id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [
+          reference,
+          payload.data.access_code,
+          payload.data.authorization_url,
+          amountVal,
+          currency,
+          "pending",
+          paymentId,
+          params.driver_id || null,
+          params.rental_id || null,
+          params.vehicle_id || null,
+        ]
+      );
+    } catch (e: any) {
+      console.error("[Paystack Service] Error recording paystack transaction:", e.message);
+      throw new Error(`Failed to record Paystack transaction: ${e.message}`);
+    }
+
+    return {
+      authorization_url: payload.data.authorization_url,
+      access_code: payload.data.access_code,
+      reference,
+      payment_id: paymentId,
+    };
   }
-
-  if (
-    payload?.status !== true ||
-    !payload?.data?.authorization_url ||
-    !payload?.data?.access_code
-  ) {
-    throw new Error(
-      "Paystack transaction initialization returned invalid checkout credentials"
-    );
-  }
-
-  const pool = getDbPool();
-
-  let paymentId: string | null = null;
-
-  try {
-    const pRes = await pool.query(
-      `INSERT INTO public.payments (
-        amount,
-        currency,
-        payment_method,
-        status,
-        driver_id,
-        owner_id,
-        rental_id,
-        vehicle_id,
-        purpose,
-        transaction_id
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-      RETURNING id`,
-      [
-        amountVal,
-        currency,
-        "paystack",
-        "pending",
-        params.driver_id || null,
-        params.owner_id || null,
-        params.rental_id || null,
-        params.vehicle_id || null,
-        purpose,
-        reference,
-      ]
-    );
-
-    paymentId =
-      pRes.rows[0]?.id || null;
-  } catch (e: any) {
-    console.error(
-      "[Paystack Service] Error recording payment row:",
-      e.message
-    );
-
-    throw new Error(
-      `Failed to create payment record: ${e.message}`
-    );
-  }
-
-  try {
-    await pool.query(
-      `INSERT INTO public.paystack_transactions (
-        reference,
-        access_code,
-        authorization_url,
-        amount,
-        currency,
-        status,
-        payment_id,
-        driver_id,
-        rental_id,
-        vehicle_id
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-      [
-        reference,
-        payload.data.access_code,
-        payload.data.authorization_url,
-        amountVal,
-        currency,
-        "pending",
-        paymentId,
-        params.driver_id || null,
-        params.rental_id || null,
-        params.vehicle_id || null,
-      ]
-    );
-  } catch (e: any) {
-    console.error(
-      "[Paystack Service] Error recording paystack transaction:",
-      e.message
-    );
-
-    
-throw new Error(
-  `Failed to record Paystack transaction: ${e.message}`
-);
-}
-
-return {
-  authorization_url: payload.data.authorization_url,
-  access_code: payload.data.access_code,
-  reference,
-  payment_id: paymentId,
-};
-}
 
  async verifyPaystackTransaction(
   reference: string,
@@ -1809,6 +1842,97 @@ if (
       throw error;
     }
   }
+} else if (eventType === "PAYMENT.CAPTURE.DENIED") {
+  const captureId = resource.id || null;
+  const txLookup = await pool.query(
+    `SELECT payment_id, order_id FROM public.paypal_transactions
+     WHERE order_id = $1 OR ($2::text IS NOT NULL AND capture_id = $2::text)
+     LIMIT 1`,
+    [orderId, captureId],
+  );
+  const paymentId = txLookup.rows[0]?.payment_id;
+  await pool.query(
+    `UPDATE public.paypal_transactions SET status = 'failed', updated_at = now()
+     WHERE order_id = $1 OR ($2::text IS NOT NULL AND capture_id = $2::text)`,
+    [orderId, captureId],
+  );
+  if (paymentId) {
+    await pool
+      .query(
+        `SELECT public.transition_payment_state('payment', $1, 'failed', $2, $3::jsonb)`,
+        [paymentId, "PayPal capture denied", JSON.stringify({ event_id: eventId, event_type: eventType })],
+      )
+      .catch(() => undefined);
+  }
+} else if (
+  eventType === "PAYMENT.CAPTURE.REFUNDED" ||
+  eventType === "PAYMENT.CAPTURE.REVERSED"
+) {
+  const captureId = resource.id || null;
+  const txLookup = await pool.query(
+    `SELECT payment_id, order_id FROM public.paypal_transactions
+     WHERE order_id = $1 OR ($2::text IS NOT NULL AND capture_id = $2::text)
+     LIMIT 1`,
+    [orderId, captureId],
+  );
+  const paymentId = txLookup.rows[0]?.payment_id;
+  await pool.query(
+    `UPDATE public.paypal_transactions SET status = 'refunded', updated_at = now()
+     WHERE order_id = $1 OR ($2::text IS NOT NULL AND capture_id = $2::text)`,
+    [orderId, captureId],
+  );
+  if (paymentId) {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `SELECT public.transition_payment_state('payment', $1, 'refunded', $2, $3::jsonb)`,
+        [paymentId, `PayPal ${eventType}`, JSON.stringify({ event_id: eventId, event_type: eventType })],
+      );
+      const entries = await client.query(
+        `SELECT id FROM public.wallet_ledger_entries
+         WHERE reference_table = 'payments' AND reference_id = $1 AND status = 'posted' AND entry_type <> 'adjustment'`,
+        [paymentId],
+      );
+      for (const entry of entries.rows) {
+        await client.query(`SELECT public.reverse_wallet_entry($1, $2)`, [entry.id, `PayPal ${eventType}`]);
+      }
+      await client.query("COMMIT");
+    } catch (e) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+} else if (
+  eventType === "CUSTOMER.DISPUTE.CREATED" ||
+  eventType === "CUSTOMER.DISPUTE.UPDATED"
+) {
+  const disputeId = resource.dispute_id || orderId || eventId;
+  const disputedTx = Array.isArray(resource.disputed_transactions) ? resource.disputed_transactions[0] : null;
+  const sellerTxId = disputedTx?.seller_transaction_id || disputedTx?.buyer_transaction_id || null;
+  const txLookup = sellerTxId
+    ? await pool.query(
+        `SELECT payment_id, driver_id FROM public.paypal_transactions
+         WHERE capture_id = $1 OR order_id = $1 LIMIT 1`,
+        [sellerTxId],
+      )
+    : { rows: [] };
+  const paymentId = txLookup.rows[0]?.payment_id || null;
+  await pool
+    .query(
+      `INSERT INTO public.reconciliation_alerts (
+         alert_type, severity, entity_type, entity_id, title, message, metadata
+       ) VALUES ('paypal_dispute', 'high', 'payment', $1, $2, $3, $4::jsonb)`,
+      [
+        paymentId,
+        `PayPal Dispute (${eventType})`,
+        `Dispute ${disputeId}: ${resource.reason || "chargeback/dispute opened"}`,
+        JSON.stringify({ event_id: eventId, dispute_id: disputeId, status: resource.status || null }),
+      ],
+    )
+    .catch(() => undefined);
 }
 
 return { received: true };
@@ -1959,6 +2083,80 @@ if (eventType === "charge.success") {
     }
     throw error;
   }
+} else if (eventType === "charge.failed") {
+  const txLookup = await pool.query(
+    `SELECT payment_id FROM public.paystack_transactions WHERE reference = $1 LIMIT 1`,
+    [reference],
+  );
+  const paymentId = txLookup.rows[0]?.payment_id;
+  await pool.query(
+    `UPDATE public.paystack_transactions SET status = 'failed', gateway_response = $1, updated_at = now() WHERE reference = $2`,
+    [String(event.data?.gateway_response || "Charge failed"), reference],
+  );
+  if (paymentId) {
+    await pool
+      .query(
+        `SELECT public.transition_payment_state('payment', $1, 'failed', $2, $3::jsonb)`,
+        [paymentId, "Paystack charge failed", JSON.stringify({ reference })],
+      )
+      .catch(() => undefined);
+  }
+} else if (eventType === "refund.processed") {
+  const txLookup = await pool.query(
+    `SELECT payment_id FROM public.paystack_transactions WHERE reference = $1 LIMIT 1`,
+    [reference],
+  );
+  const paymentId = txLookup.rows[0]?.payment_id;
+  await pool.query(
+    `UPDATE public.paystack_transactions SET status = 'refunded', updated_at = now() WHERE reference = $1`,
+    [reference],
+  );
+  if (paymentId) {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `SELECT public.transition_payment_state('payment', $1, 'refunded', $2, $3::jsonb)`,
+        [paymentId, "Paystack refund.processed webhook", JSON.stringify({ reference })],
+      );
+      const entries = await client.query(
+        `SELECT id FROM public.wallet_ledger_entries
+         WHERE reference_table = 'payments' AND reference_id = $1 AND status = 'posted' AND entry_type <> 'adjustment'`,
+        [paymentId],
+      );
+      for (const entry of entries.rows) {
+        await client.query(`SELECT public.reverse_wallet_entry($1, $2)`, [entry.id, "Paystack refund processed"]);
+      }
+      await client.query("COMMIT");
+    } catch (e) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+} else if (
+  eventType === "charge.dispute.create" ||
+  eventType === "charge.dispute.remind"
+) {
+  const txLookup = await pool.query(
+    `SELECT payment_id FROM public.paystack_transactions WHERE reference = $1 LIMIT 1`,
+    [reference],
+  );
+  const paymentId = txLookup.rows[0]?.payment_id || null;
+  await pool
+    .query(
+      `INSERT INTO public.reconciliation_alerts (
+         alert_type, severity, entity_type, entity_id, title, message, metadata
+       ) VALUES ('paystack_dispute', 'high', 'payment', $1, $2, $3, $4::jsonb)`,
+      [
+        paymentId,
+        `Paystack Dispute (${eventType})`,
+        `Dispute on Paystack reference ${reference}`,
+        JSON.stringify({ reference, dispute_id: event.data?.id ?? null }),
+      ],
+    )
+    .catch(() => undefined);
 }
 
 return { received: true };

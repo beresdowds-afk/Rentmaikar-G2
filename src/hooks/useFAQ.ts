@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
+import { REGION_CACHE_INVALIDATE_EVENT } from '@/lib/regional-document-isolation';
 
 export interface FAQCategory {
   id: string;
@@ -55,53 +56,85 @@ export interface PolicyAcceptance {
   region: 'USA' | 'Nigeria' | (string & {}) | null;
 }
 
-export function useFAQ(regionFilter?: 'USA' | 'Nigeria' | (string & {}) | 'all') {
+export function useFAQ(
+  regionFilter?: 'USA' | 'Nigeria' | (string & {}) | 'all',
+  options?: { includeAllRegionsForAdmin?: boolean },
+) {
   const [categories, setCategories] = useState<FAQCategory[]>([]);
   const [items, setItems] = useState<FAQItem[]>([]);
   const [loading, setLoading] = useState(true);
 
+  const normalizedFilter = String(regionFilter ?? '').trim();
+  const allowAll = Boolean(options?.includeAllRegionsForAdmin && normalizedFilter === 'all');
+
   const fetchFAQ = useCallback(async () => {
+    // Fail closed if no valid region is resolved and caller is not an explicit multi-region admin
+    if (!allowAll && (!normalizedFilter || normalizedFilter === 'all')) {
+      setCategories([]);
+      setItems([]);
+      setLoading(false);
+      return;
+    }
+
     setLoading(true);
     try {
-      // Fetch categories
+      // Fetch categories scoped to authorized region (+ explicitly approved global 'all')
       let categoryQuery = supabase
         .from('faq_categories')
         .select('*')
         .order('display_order');
-      
-      if (regionFilter && regionFilter !== 'all') {
-        categoryQuery = categoryQuery.or(`region.eq.${regionFilter},region.eq.all`);
+
+      if (!allowAll) {
+        categoryQuery = categoryQuery.or(`region.eq.${normalizedFilter},region.eq.all`);
       }
 
       const { data: categoriesData, error: categoriesError } = await categoryQuery;
       if (categoriesError) throw categoriesError;
 
-      // Fetch items
+      // Fetch items scoped to authorized region (+ explicitly approved global 'all')
       let itemsQuery = supabase
         .from('faq_items')
         .select('*, category:faq_categories(*)')
         .order('display_order');
-      
-      if (regionFilter && regionFilter !== 'all') {
-        itemsQuery = itemsQuery.or(`region.eq.${regionFilter},region.eq.all`);
+
+      if (!allowAll) {
+        itemsQuery = itemsQuery.or(`region.eq.${normalizedFilter},region.eq.all`);
       }
 
       const { data: itemsData, error: itemsError } = await itemsQuery;
       if (itemsError) throw itemsError;
 
-      setCategories(categoriesData as FAQCategory[] || []);
-      setItems(itemsData as FAQItem[] || []);
+      // Defense-in-depth client-side guard: fail closed on unclassified (null/empty) or foreign rows
+      const matchesAllowed = (rowRegion: string | null | undefined) => {
+        if (allowAll) return true;
+        const val = String(rowRegion ?? '').trim().toLowerCase();
+        if (!val) return false;
+        return val === normalizedFilter.toLowerCase() || val === 'all' || val === 'global';
+      };
+
+      setCategories(((categoriesData as FAQCategory[]) || []).filter((c) => matchesAllowed(c.region)));
+      setItems(((itemsData as FAQItem[]) || []).filter((i) => matchesAllowed(i.region)));
     } catch (error) {
       console.error('Error fetching FAQ:', error);
       toast.error('Failed to load FAQ');
     } finally {
       setLoading(false);
     }
-  }, [regionFilter]);
+  }, [normalizedFilter, allowAll]);
 
   useEffect(() => {
     fetchFAQ();
   }, [fetchFAQ]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onInvalidate = () => {
+      setCategories([]);
+      setItems([]);
+    };
+    window.addEventListener(REGION_CACHE_INVALIDATE_EVENT, onInvalidate);
+    return () => window.removeEventListener(REGION_CACHE_INVALIDATE_EVENT, onInvalidate);
+  }, []);
 
   // Admin functions
   const createCategory = async (category: Partial<FAQCategory>) => {
@@ -212,34 +245,78 @@ export function useFAQ(regionFilter?: 'USA' | 'Nigeria' | (string & {}) | 'all')
   };
 }
 
-export function usePolicyVersions() {
+export function usePolicyVersions(
+  regionFilter?: 'USA' | 'Nigeria' | (string & {}),
+  options?: { includeAllRegionsForAdmin?: boolean },
+) {
   const [policies, setPolicies] = useState<PolicyVersion[]>([]);
   const [loading, setLoading] = useState(true);
 
+  const normalizedFilter = String(regionFilter ?? '').trim();
+  const includeAll = Boolean(options?.includeAllRegionsForAdmin);
+
   const fetchPolicies = useCallback(async () => {
+    // Non-admin callers MUST supply a resolved region; never fetch foreign policies into browser state.
+    if (!includeAll && !normalizedFilter) {
+      setPolicies([]);
+      setLoading(false);
+      return;
+    }
+
     setLoading(true);
     try {
-      const { data, error } = await supabase
+      let query = supabase
         .from('policy_versions')
         .select('*')
         .order('effective_date', { ascending: false });
-      
+
+      if (!includeAll) {
+        query = query.eq('region', normalizedFilter).eq('is_active', true);
+      }
+
+      const { data, error } = await query;
+
       if (error) throw error;
-      setPolicies(data as PolicyVersion[] || []);
+      const rows = (data as PolicyVersion[]) || [];
+      setPolicies(
+        includeAll
+          ? rows
+          : rows.filter(
+              (p) =>
+                p.is_active &&
+                String(p.region ?? '').trim().toLowerCase() === normalizedFilter.toLowerCase(),
+            ),
+      );
     } catch (error) {
       console.error('Error fetching policies:', error);
       toast.error('Failed to load policies');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [normalizedFilter, includeAll]);
 
   useEffect(() => {
     fetchPolicies();
   }, [fetchPolicies]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined' || includeAll) return;
+    const onInvalidate = () => {
+      setPolicies([]);
+    };
+    window.addEventListener(REGION_CACHE_INVALIDATE_EVENT, onInvalidate);
+    return () => window.removeEventListener(REGION_CACHE_INVALIDATE_EVENT, onInvalidate);
+  }, [includeAll]);
+
   const getActivePolicy = (type: 'terms' | 'privacy', region: 'USA' | 'Nigeria' | (string & {})) => {
-    return policies.find(p => p.policy_type === type && p.region === region && p.is_active);
+    const target = String(region ?? '').trim().toLowerCase();
+    if (!target) return undefined;
+    return policies.find(
+      (p) =>
+        p.policy_type === type &&
+        String(p.region ?? '').trim().toLowerCase() === target &&
+        p.is_active,
+    );
   };
 
   const createPolicy = async (policy: Partial<PolicyVersion>) => {

@@ -206,6 +206,71 @@ Deno.serve(async (req) => {
         log.push({ event: "step_done", key, ms: Date.now() - started });
         await admin.from("region_definitions").update({ build_log: log }).eq("id", region.id);
       }
+
+      // Seed strictly region-isolated baseline legal documents & agreement template
+      // so newly created Region Builder regions inherit full regional isolation immediately.
+      const today = new Date().toISOString().slice(0, 10);
+      const { data: existingPolicies } = await admin
+        .from("policy_versions")
+        .select("policy_type")
+        .eq("region", spec.country_name)
+        .eq("is_active", true);
+      const existingTypes = new Set((existingPolicies ?? []).map((p: any) => p.policy_type));
+
+      if (!existingTypes.has("terms")) {
+        await admin.from("policy_versions").insert({
+          policy_type: "terms",
+          version: "1.0",
+          region: spec.country_name,
+          document_scope: "region_specific",
+          title: `Terms of Use — ${spec.country_name}`,
+          summary: `Platform Terms of Use governing Rentmaikar rentals, payments (${spec.currency}), and operations in ${spec.country_name}.`,
+          content: `These Terms of Use govern your use of the Rentmaikar platform in ${spec.country_name}. All vehicle rentals, listings, payments, and settlements in ${spec.country_name} are denominated in ${spec.currency} (${spec.currency_symbol}) and subject to applicable laws of ${spec.country_name}.`,
+          effective_date: today,
+          is_active: true,
+          created_by: userData.user.id,
+        });
+      }
+
+      if (!existingTypes.has("privacy")) {
+        await admin.from("policy_versions").insert({
+          policy_type: "privacy",
+          version: "1.0",
+          region: spec.country_name,
+          document_scope: "region_specific",
+          title: `Privacy Policy — ${spec.country_name}`,
+          summary: `Regional data protection and privacy practices for Rentmaikar users in ${spec.country_name}.`,
+          content: `This Privacy Policy explains how Rentmaikar collects, processes, and protects personal, vehicle, telemetry, and payment records for users in ${spec.country_name} in accordance with applicable ${spec.country_name} data protection laws.`,
+          effective_date: today,
+          is_active: true,
+          created_by: userData.user.id,
+        });
+      }
+
+      const { data: existingTemplates } = await admin
+        .from("legal_agreement_templates")
+        .select("id")
+        .eq("region", spec.country_name)
+        .eq("agreement_type", "vehicle_rental")
+        .eq("is_active", true)
+        .limit(1);
+
+      if (!existingTemplates || existingTemplates.length === 0) {
+        await admin.from("legal_agreement_templates").insert({
+          template_key: "owner_driver_agreement",
+          agreement_type: "vehicle_rental",
+          region: spec.country_name,
+          document_scope: "region_specific",
+          title: `Owner and Driver Rental Agreement — ${spec.country_name}`,
+          version: "1.0",
+          content: `OWNER AND RENTER AGREEMENT (${spec.country_name})\n\nAgreement Date: {{agreement_date}}\nRegion: ${spec.country_name}\nCurrency: ${spec.currency} (${spec.currency_symbol})\n\n{{owner_full_name}} ("OWNER") and {{driver_full_name}} ("DRIVER") agree to the rental of {{vehicle_make_model_year}} (VIN: {{vehicle_vin}}, Plate: {{license_plate}}) under the laws and operating rules of ${spec.country_name}.`,
+          is_active: true,
+          created_by: userData.user.id,
+          updated_by: userData.user.id,
+        });
+      }
+
+      log.push({ event: "legal_documents_seeded", region: spec.country_name, at: new Date().toISOString() });
       log.push({ event: "succeeded", at: new Date().toISOString() });
       await admin.from("region_definitions").update({ status: "ready", build_log: log }).eq("id", region.id);
     } catch (genErr: any) {

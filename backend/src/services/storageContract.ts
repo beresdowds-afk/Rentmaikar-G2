@@ -87,6 +87,8 @@ export const PURPOSE_CONFIGS: Record<StoragePurpose, PurposeConfig> = {
 
 export interface UploadFileMetadata {
   purpose: StoragePurpose;
+  /** Optional region claim validated against authoritative server-side user region. */
+  region?: string;
   // Specific to user_document
   documentType?: string;
   documentCategory?: "identification" | "vehicle";
@@ -119,6 +121,7 @@ export interface UploadFileRequestParams extends UploadFileMetadata {
 
 export interface DeleteFileRequest {
   purpose: StoragePurpose;
+  region?: string;
   filePath?: string;
   fileUrl?: string;
   documentId?: string;
@@ -128,6 +131,7 @@ export interface DeleteFileRequest {
 
 export interface GetFileUrlRequest {
   purpose: StoragePurpose;
+  region?: string;
   filePath?: string;
   fileUrl?: string;
   documentId?: string;

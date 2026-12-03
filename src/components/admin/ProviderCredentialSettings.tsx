@@ -58,11 +58,14 @@ function ProviderForm({ provider }: { provider: "hologram" | "traccar" }) {
         payload.base_url = cleaned;
       }
       if (Object.keys(payload).length === 0) throw new Error("Enter at least one value");
-      const { error } = await supabase.rpc("provider_write_credentials" as never, {
-        _provider: provider,
-        _values: payload,
-        _notes: null,
-      } as never);
+      const { error } = await supabase.functions.invoke("admin-financials", {
+        body: {
+          action: "write_provider_credentials",
+          provider,
+          values: payload,
+          notes: null,
+        },
+      });
       if (error) throw error;
     },
     onSuccess: async () => {

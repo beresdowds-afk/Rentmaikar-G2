@@ -74,8 +74,12 @@ const ReconciliationLogsPage = () => {
   }, [runs, alerts]);
 
   const ackAlert = async (id: string) => {
-    await supabase.from("reconciliation_alerts")
-      .update({ acknowledged_at: new Date().toISOString() }).eq("id", id);
+    await supabase.functions.invoke("admin-financials", {
+      body: {
+        action: "acknowledge_reconciliation_alert",
+        alert_id: id,
+      },
+    });
     load();
   };
 

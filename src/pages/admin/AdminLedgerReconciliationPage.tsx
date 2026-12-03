@@ -67,9 +67,12 @@ export default function AdminLedgerReconciliationPage() {
     queryKey: ["ledger-reconciliation", paymentId],
     enabled: Boolean(paymentId),
     queryFn: async (): Promise<ReconResult> => {
-      const { data, error } = await supabase.rpc("admin_reconcile_payment_ledger" as never, {
-        _payment_id: paymentId,
-      } as never);
+      const { data, error } = await supabase.functions.invoke("admin-financials", {
+        body: {
+          action: "reconcile_payment_ledger",
+          payment_id: paymentId,
+        },
+      });
       if (error) throw error;
       return data as unknown as ReconResult;
     },
@@ -78,9 +81,12 @@ export default function AdminLedgerReconciliationPage() {
   const sweep = useQuery({
     queryKey: ["ledger-mismatch-sweep"],
     queryFn: async () => {
-      const { data, error } = await supabase.rpc("admin_scan_ledger_mismatches" as never, {
-        _limit: 100,
-      } as never);
+      const { data, error } = await supabase.functions.invoke("admin-financials", {
+        body: {
+          action: "scan_ledger_mismatches",
+          limit: 100,
+        },
+      });
       if (error) throw error;
       return data as unknown as {
         mismatches: {

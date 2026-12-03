@@ -18,7 +18,7 @@ import {
   correlationHeaders,
 } from "../_shared/webhook-logger.ts";
 
-import { postLedgerEntry, settlePaymentFinancials } from "../_shared/wallet-ledger.ts";
+import { settlePaymentFinancials } from "../_shared/wallet-ledger.ts";
 
 async function notifyPush(paymentId: string, rentalId: string | null, status: string, amount?: number, currency?: string, reference?: string) {
   const secret = Deno.env.get("CRON_SECRET");
@@ -188,55 +188,51 @@ Deno.serve(async (req) => {
       }
     }
 
-  } else if (evt.event === "transfer.success" || evt.event === "transfer.failed") {
+  } else if (evt.event === "transfer.success" || evt.event === "transfer.failed" || evt.event === "transfer.reversed") {
     const ref = evt?.data?.reference ?? evt?.data?.transfer_code;
     if (ref) {
-      const success = evt.event === "transfer.success";
-      const { data: payoutRow } = await supabase.from("owner_payouts")
-        .update({
-          status: success ? "completed" : "failed",
-          processed_at: new Date().toISOString(),
-          failure_reason: success ? null : evt.data.reason ?? "transfer failed",
-          raw_payload: evt.data,
-        }).eq("transfer_reference", ref).select("id, owner_id, amount, currency").maybeSingle();
+      const outcome =
+        evt.event === "transfer.success"
+          ? "settled"
+          : evt.event === "transfer.reversed"
+          ? "reversed"
+          : "failed";
+      const { data: payoutRow } = await supabase
+        .from("owner_payouts")
+        .select("id, owner_id, amount, currency")
+        .eq("transfer_reference", ref)
+        .maybeSingle();
 
       if (payoutRow?.id) {
-        await transitionState(
-          supabase, "payout", payoutRow.id,
-          success ? "completed" : "failed",
-          success ? "paystack transfer.success" : (evt.data.reason ?? "transfer failed"),
-          {},
-          logger,
-        );
-      }
-
-      if (payoutRow?.owner_id) {
-
-        const res = await postLedgerEntry(supabase, {
-          userId: payoutRow.owner_id,
-          accountType: "owner",
-          currency: payoutRow.currency,
-          direction: success ? "debit" : "credit",
-          amount: Number(payoutRow.amount),
-          entryType: success ? "payout" : "payout_reversal",
-          idempotencyKey: `payout:${payoutRow.id}:${success ? "settled" : "reversed"}`,
-          referenceTable: "owner_payouts",
-          referenceId: payoutRow.id,
-          provider: "paystack",
-          providerReference: ref,
-          description: success ? "Owner payout settled" : "Owner payout failed — funds returned",
+        const providerAmount = evt?.data?.amount != null ? Number(evt.data.amount) / 100 : null;
+        const { data: finalized, error: finalizeErr } = await supabase.rpc("finalize_owner_payout", {
+          _payout_id: payoutRow.id,
+          _outcome: outcome,
+          _provider: "paystack",
+          _evidence: {
+            transfer_reference: ref,
+            event: evt.event,
+            failure_reason: outcome === "settled" ? null : (evt.data?.reason ?? evt.event),
+            raw: evt.data ?? {},
+          },
+          _expected_amount: Number.isFinite(providerAmount) ? providerAmount : null,
+          _expected_currency: evt?.data?.currency ?? null,
         });
-        if (!res.ok) console.error("[paystack-webhook] ledger payout error:", res.error);
+        if (finalizeErr || !finalized?.ok) {
+          console.error("[paystack-webhook] finalize_owner_payout error:", finalizeErr?.message ?? finalized?.error);
+        }
 
-        await notifyWithdrawalEvent(supabase, {
-          event: success ? "completed" : "failed",
-          ownerId: payoutRow.owner_id,
-          amount: Number(payoutRow.amount),
-          currency: payoutRow.currency,
-          provider: "paystack",
-          payoutId: payoutRow.id,
-          reason: success ? null : (evt.data.reason ?? "transfer failed"),
-        });
+        if (payoutRow.owner_id && !finalized?.duplicate) {
+          await notifyWithdrawalEvent(supabase, {
+            event: outcome === "settled" ? "completed" : "failed",
+            ownerId: payoutRow.owner_id,
+            amount: Number(payoutRow.amount),
+            currency: payoutRow.currency,
+            provider: "paystack",
+            payoutId: payoutRow.id,
+            reason: outcome === "settled" ? null : (evt.data?.reason ?? "transfer failed"),
+          });
+        }
       }
     }
   }

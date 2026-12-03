@@ -170,6 +170,23 @@ webhooksRouter.post("/twilio-webhook", (req: Request, res: Response) => {
   return res.status(200).send("<Response></Response>");
 });
 
+function extractRawWebhookBody(req: Request): string {
+  const raw = (req as any).rawBody;
+  if (Buffer.isBuffer(raw)) return raw.toString("utf8");
+  if (typeof raw === "string") return raw;
+  if (Buffer.isBuffer(req.body)) return req.body.toString("utf8");
+  if (typeof req.body === "string") return req.body;
+  return "";
+}
+
+function classifyWebhookErrorStatus(err: any): number {
+  const msg = String(err?.message || "").toLowerCase();
+  if (msg.includes("signature") && !msg.includes("not configured")) return 401;
+  if (msg.includes("not configured") || msg.includes("paypal_mode")) return 503;
+  if (msg.includes("required") || msg.includes("invalid json") || msg.includes("invalid ") || msg.includes("missing ")) return 400;
+  return 500;
+}
+
 /**
  * POST /api/webhooks/paypal
  * Authoritative PayPal Webhook Handler
@@ -177,11 +194,13 @@ webhooksRouter.post("/twilio-webhook", (req: Request, res: Response) => {
 webhooksRouter.post("/paypal", async (req: Request, res: Response) => {
   try {
     const { paymentService } = await import("../services/paymentService");
-    const result = await paymentService.handlePayPalWebhook(req.headers as Record<string, string>, req.body);
+    const rawBody = extractRawWebhookBody(req);
+    const result = await paymentService.handlePayPalWebhook(req.headers as Record<string, string>, rawBody);
     return res.status(200).json(result);
   } catch (err: any) {
     console.error("[Webhook][PayPal] Error:", err.message);
-    return res.status(200).json({ received: false, error: err.message });
+    const status = classifyWebhookErrorStatus(err);
+    return res.status(status).json({ received: false, error: err.message });
   }
 });
 
@@ -192,11 +211,13 @@ webhooksRouter.post("/paypal", async (req: Request, res: Response) => {
 webhooksRouter.post("/paystack", async (req: Request, res: Response) => {
   try {
     const { paymentService } = await import("../services/paymentService");
-    const result = await paymentService.handlePaystackWebhook(req.headers as Record<string, string>, req.body);
+    const rawBody = extractRawWebhookBody(req);
+    const result = await paymentService.handlePaystackWebhook(req.headers as Record<string, string>, rawBody);
     return res.status(200).json(result);
   } catch (err: any) {
     console.error("[Webhook][Paystack] Error:", err.message);
-    return res.status(200).json({ received: false, error: err.message });
+    const status = classifyWebhookErrorStatus(err);
+    return res.status(status).json({ received: false, error: err.message });
   }
 });
 
@@ -207,18 +228,13 @@ webhooksRouter.post("/paystack", async (req: Request, res: Response) => {
 webhooksRouter.post("/opay", async (req: Request, res: Response) => {
   try {
     const { handleOpayWebhook } = await import("../services/opayService");
-    const rawBody = Buffer.isBuffer((req as any).rawBody)
-      ? (req as any).rawBody.toString("utf8")
-      : Buffer.isBuffer(req.body)
-      ? req.body.toString("utf8")
-      : typeof req.body === "string"
-      ? req.body
-      : JSON.stringify(req.body);
+    const rawBody = extractRawWebhookBody(req);
     const result = await handleOpayWebhook(req.headers as Record<string, any>, rawBody);
     return res.status(200).json(result);
   } catch (err: any) {
     console.error("[Webhook][OPay] Error:", err.message);
-    return res.status(200).json({ code: "99999", message: err.message });
+    const status = classifyWebhookErrorStatus(err);
+    return res.status(status).json({ received: false, code: "99999", message: err.message });
   }
 });
 

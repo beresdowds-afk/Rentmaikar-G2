@@ -98,10 +98,13 @@ Deno.serve(async (req) => {
 
   if (!signatureValid) {
     logger.warn("signature.invalid", { reason: verification.reason });
+    const unconfigured =
+      verification.reason === "missing_credentials" ||
+      verification.reason === "missing_webhook_id";
     return new Response(
-      JSON.stringify({ received: true, verified: false, reason: verification.reason }),
+      JSON.stringify({ received: false, verified: false, reason: verification.reason }),
       {
-        status: 202,
+        status: unconfigured ? 503 : 401,
         headers: { ...corsHeaders, ...correlationHeaders(logger), "Content-Type": "application/json" },
       },
     );

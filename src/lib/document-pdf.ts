@@ -1,16 +1,11 @@
-import { supabase } from "@/integrations/supabase/client";
+import { backendBridge } from "@/lib/backend-bridge";
 
-const FUNCTIONS_URL = `https://${import.meta.env.VITE_SUPABASE_PROJECT_ID}.functions.supabase.co`;
-
-/** Fetch the server-rendered HTML for an invoice or receipt. */
+/** Fetch the server-rendered HTML for an invoice or receipt through Cloud Run BackendBridge. */
 export async function fetchDocumentHtml(kind: "invoice" | "receipt", id: string): Promise<string> {
-  const { data: { session } } = await supabase.auth.getSession();
-  const res = await fetch(`${FUNCTIONS_URL}/billing-portal`, {
+  const res = await backendBridge.invokeRawEdgeFunction("billing-portal", {
     method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${session?.access_token ?? ""}` },
     body: JSON.stringify({ action: "render_html", kind, id }),
   });
-  if (!res.ok) throw new Error(`Unable to load ${kind}`);
   return res.text();
 }
 

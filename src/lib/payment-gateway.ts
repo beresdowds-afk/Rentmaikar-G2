@@ -292,7 +292,7 @@ export class PaymentGateway {
       });
       if (error) throw error;
       return {
-        success: data?.status === 'completed',
+        success: data?.success === true || data?.status === 'success' || data?.status === 'completed',
         transactionId: reference,
         gatewayResponse: data,
       };
@@ -386,7 +386,7 @@ export class PaymentGateway {
   }
 
   /**
-   * Process refund
+   * Process authoritative refund through Cloud Run financial gateway
    */
   async processRefund(
     originalTransactionId: string,
@@ -394,22 +394,26 @@ export class PaymentGateway {
     reason: string
   ): Promise<PaymentResult> {
     try {
-      console.log(`[${this.gateway}] Processing refund:`, {
-        originalTransactionId,
-        amount,
-        reason,
+      const { data, error } = await supabase.functions.invoke('process-refund', {
+        body: {
+          payment_id: originalTransactionId,
+          amount,
+          reason,
+        },
+        headers: idempotencyHeaders('refund.payment', {
+          paymentId: originalTransactionId,
+          amount,
+        }),
       });
-
-      const mockRefundId = `REFUND-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+      if (error) throw error;
+      if (data?.ok === false) {
+        throw new Error(data?.error || 'Refund failed');
+      }
 
       return {
         success: true,
-        transactionId: mockRefundId,
-        gatewayResponse: {
-          status: 'completed',
-          refund_id: mockRefundId,
-          amount,
-        },
+        transactionId: data?.refundId ?? originalTransactionId,
+        gatewayResponse: data,
       };
     } catch (error) {
       console.error(`[${this.gateway}] Refund failed:`, error);

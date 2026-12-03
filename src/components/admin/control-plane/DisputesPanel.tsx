@@ -150,32 +150,17 @@ export const DisputesPanel: React.FC = () => {
       newStatus: string;
       notes: string;
     }) => {
-      const now = new Date().toISOString();
-      const { error } = await supabase
-        .from("payment_disputes")
-        .update({
+      const { data, error } = await supabase.functions.invoke("admin-financials", {
+        body: {
+          action: "adjudicate_control_plane_dispute",
+          dispute_id: disputeId,
           status: newStatus,
-          resolved_at: now,
           resolution_notes: notes,
-          resolved_by: "Control Plane Adjudication Officer",
-        })
-        .eq("id", disputeId);
-
+          payment_id: selectedDispute?.payment_id ?? null,
+        },
+      });
       if (error) throw error;
-
-      // Automatically append to outbound_decision_log for full decision audit
-      try {
-        await supabase.from("outbound_decision_log").insert({
-          channel: "dispute_resolution",
-          provider: "rentmaikar_adjudication",
-          decision: newStatus === "resolved_merchant" ? "approved" : "blocked",
-          reason: `Dispute Adjudicated: ${newStatus}. Notes: ${notes.slice(0, 200)}`,
-          recipient_masked: `payment:${selectedDispute?.payment_id}`,
-          notification_type: "dispute_adjudication",
-        });
-      } catch (logErr) {
-        console.warn("Outbound decision log mirror notice:", logErr);
-      }
+      if ((data as { error?: string })?.error) throw new Error((data as { error: string }).error);
     },
     onSuccess: () => {
       toast.success("Dispute Adjudicated Successfully: Decision entered into audit record.");

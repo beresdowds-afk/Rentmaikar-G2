@@ -15,6 +15,11 @@ import {
 } from "../services/functionAccessPolicy";
 import { limitJsonPayload, rateLimit } from "../services/requestGuards";
 import type { AuthContext } from "../services/fileUploadService";
+import { getDbPool } from "../services/dbPool";
+import {
+  AUTHORITATIVE_BACKEND_FUNCTIONS,
+  dispatchAuthoritativeFinancialFunction,
+} from "./functions";
 
 export const bridgeRouter = Router();
 
@@ -323,6 +328,49 @@ bridgeRouter.post(
           }
         }
 
+        const financialResult = await dispatchAuthoritativeFinancialFunction({
+          functionName: targetFunction,
+          method: req.method,
+          body: functionBody,
+          headers: req.headers as Record<string, any>,
+          query: req.query as Record<string, any>,
+          rawBody: (req as any).rawBody,
+          gatedCaller: functionDecision.caller,
+        });
+        if (financialResult !== null) {
+          const ok = financialResult.status >= 200 && financialResult.status < 400;
+          result = {
+            success: ok,
+            status: financialResult.status,
+            functionName: targetFunction,
+            data: financialResult.body,
+            error: !ok ? financialResult.body?.error || `HTTP ${financialResult.status}` : undefined,
+            provider: "cloud_run_authoritative",
+            latencyMs: Date.now() - startTime,
+          };
+          if (!ok) {
+            return res.status(financialResult.status).json({
+              status: "error",
+              success: false,
+              action,
+              correlationId,
+              channel,
+              error: result.error,
+              data: result,
+            });
+          }
+          break;
+        }
+
+        if (AUTHORITATIVE_BACKEND_FUNCTIONS.has(targetFunction)) {
+          return res.status(501).json({
+            status: "error",
+            success: false,
+            error: `Authoritative Cloud Run function '${targetFunction}' must be invoked via /api/functions/${targetFunction}`,
+            correlationId,
+          });
+        }
+
         const edgeResult = await supabaseBackendService.invokeEdgeFunction(targetFunction, functionBody, {
           userToken: clientAuth,
           allowAnonymous: functionDecision.via === "public",
@@ -628,24 +676,47 @@ bridgeRouter.post(
     `recon-${Date.now().toString(36)}-${crypto.randomUUID()}`;
 
   try {
-    const supabase = supabaseBackendService.getClient();
+    const pool = getDbPool();
     let recordFound: any = null;
 
     if (idempotencyKey && recordType === "payment") {
-      const { data } = await supabase
-        .from("payment_transactions")
-        .select("id, status, amount, currency, created_at, reference")
-        .eq("idempotency_key", idempotencyKey)
-        .maybeSingle();
-      recordFound = data;
+      const { rows } = await pool.query(
+        `SELECT id, status, amount, currency, created_at, transaction_id AS reference, idempotency_key
+         FROM public.payments
+         WHERE idempotency_key = $1
+         LIMIT 1`,
+        [String(idempotencyKey)],
+      );
+      recordFound = rows[0] || null;
     } else if (recordId && recordType === "payment") {
-      const { data } = await supabase
-        .from("payment_transactions")
-        .select("id, status, amount, currency, created_at, reference")
-        .eq("id", recordId)
-        .maybeSingle();
-      recordFound = data;
+      const { rows } = await pool.query(
+        `SELECT id, status, amount, currency, created_at, transaction_id AS reference, idempotency_key
+         FROM public.payments
+         WHERE id = $1
+         LIMIT 1`,
+        [String(recordId)],
+      );
+      recordFound = rows[0] || null;
+    } else if (idempotencyKey && recordType === "payout") {
+      const { rows } = await pool.query(
+        `SELECT id, status, amount, currency, created_at, transfer_reference AS reference, idempotency_key
+         FROM public.owner_payouts
+         WHERE idempotency_key = $1
+         LIMIT 1`,
+        [String(idempotencyKey)],
+      );
+      recordFound = rows[0] || null;
+    } else if (recordId && recordType === "payout") {
+      const { rows } = await pool.query(
+        `SELECT id, status, amount, currency, created_at, transfer_reference AS reference, idempotency_key
+         FROM public.owner_payouts
+         WHERE id = $1
+         LIMIT 1`,
+        [String(recordId)],
+      );
+      recordFound = rows[0] || null;
     } else if (idempotencyKey) {
+      const supabase = supabaseBackendService.getClient();
       const { data } = await supabase
         .from("marketing_webhooks")
         .select("id, processing_status, created_at")

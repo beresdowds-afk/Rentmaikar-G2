@@ -10,18 +10,6 @@ src/components/admin/ApplicationManagement.tsx: error TS2345: Argument of type '
 src/components/admin/CannedRepliesManager.tsx: error TS2339: Property 'bracketSyntax' does not exist on type 'PlaceholderDefinition'.
 src/components/admin/CannedRepliesManager.tsx: error TS2339: Property 'example' does not exist on type 'PlaceholderDefinition'.
 src/components/admin/CannedRepliesManager.tsx: error TS2367: This comparison appears to be unintentional because the types '"email" | "sms" | "whatsapp"' and '"all"' have no overlap.
-src/components/admin/IoTMonitoringHub.tsx: error TS2339: Property 'ACCIDENT' does not exist on type '{ GPS: { parkedIntervalMs: number; movingIntervalMs: number; movingThresholdMph: number; }; ENGINE: { intervalMs: number; }; }'.
-src/components/admin/IoTMonitoringHub.tsx: error TS2339: Property 'BATCH' does not exist on type '{ GPS: { parkedIntervalMs: number; movingIntervalMs: number; movingThresholdMph: number; }; ENGINE: { intervalMs: number; }; }'.
-src/components/admin/IoTMonitoringHub.tsx: error TS2339: Property 'DIAGNOSTICS' does not exist on type '{ GPS: { parkedIntervalMs: number; movingIntervalMs: number; movingThresholdMph: number; }; ENGINE: { intervalMs: number; }; }'.
-src/components/admin/IoTMonitoringHub.tsx: error TS2339: Property 'description' does not exist on type 'AlertRule'.
-src/components/admin/IoTMonitoringHub.tsx: error TS2339: Property 'enabled' does not exist on type 'AlertRule'.
-src/components/admin/IoTMonitoringHub.tsx: error TS2339: Property 'maxBandwidthPerVehiclePerHour' does not exist on type '{ maxSpeedMph: number; maxCoolantTempC: number; minBatteryVolts: number; offlineTimeoutSeconds: number; }'.
-src/components/admin/IoTMonitoringHub.tsx: error TS2339: Property 'maxMessagesPerVehiclePerMinute' does not exist on type '{ maxSpeedMph: number; maxCoolantTempC: number; minBatteryVolts: number; offlineTimeoutSeconds: number; }'.
-src/components/admin/IoTMonitoringHub.tsx: error TS2339: Property 'messageBacklogThreshold' does not exist on type '{ maxSpeedMph: number; maxCoolantTempC: number; minBatteryVolts: number; offlineTimeoutSeconds: number; }'.
-src/components/admin/IoTMonitoringHub.tsx: error TS2339: Property 'qos' does not exist on type '{ intervalMs: number; }'.
-src/components/admin/IoTMonitoringHub.tsx: error TS2339: Property 'qos' does not exist on type '{ parkedIntervalMs: number; movingIntervalMs: number; movingThresholdMph: number; }'.
-src/components/admin/IoTMonitoringHub.tsx: error TS2339: Property 'source' does not exist on type 'AlertRule'.
-src/components/admin/IoTMonitoringHub.tsx: error TS2339: Property 'vehicleOfflineTimeoutMs' does not exist on type '{ maxSpeedMph: number; maxCoolantTempC: number; minBatteryVolts: number; offlineTimeoutSeconds: number; }'.
 src/components/admin/LegalAgreementsManagement.tsx: error TS2345: Argument of type 'Record<string, unknown>' is not assignable to parameter of type 'RejectExcessProperties<{ admin_witness_id?: string; admin_witness_signature?: string; admin_witnessed_at?: string; agreement_content?: string; agreement_type?: string; agreement_version?: string; created_at?: string; ... 17 more ...; vehicle_id?: string; }, Record<...>>'.
 src/components/admin/MessageComposer.tsx: error TS2304: Cannot find name 'audienceRole'.
 src/components/admin/NegativeAttestationReviewPanel.tsx: error TS2345: Argument of type '"lockdown_and_recall_vehicle"' is not assignable to parameter of type '"_match_broadcast" | "_testkit_run_trigger_guard_tests" | "activate_user_subscription" | "admin_accredit_match" | "admin_assign_driver_to_vehicle" | "admin_cancel_match" | ... 181 more ... | "voip_set_presence"'.
@@ -151,11 +139,6 @@ src/lib/auth/oauth.ts: error TS2322: Type '"google" | "apple" | "microsoft"' is 
 src/lib/file-upload-api.ts: error TS2339: Property 'fileUrl' does not exist on type 'GetFileUrlResponse'.
 src/lib/file-upload-api.ts: error TS2339: Property 'signedUrl' does not exist on type 'GetFileUrlResponse'.
 src/lib/iot-liveness.ts: error TS2352: Conversion of type '(SelectQueryError<"Invalid Relationships cannot infer result type"> | SelectQueryError<"Invalid RelationName cannot infer result type">)[]' to type 'IoTAuditLogRecord[]' may be a mistake because neither type sufficiently overlaps with the other. If this was intentional, convert the expression to 'unknown' first.
-src/lib/mqtt-client.ts: error TS2339: Property 'enabled' does not exist on type 'AlertRule'.
-src/lib/mqtt-client.ts: error TS2339: Property 'evaluate' does not exist on type 'AlertRule'.
-src/lib/mqtt-client.ts: error TS2339: Property 'qos' does not exist on type '{ intervalMs: number; }'.
-src/lib/mqtt-client.ts: error TS2339: Property 'qos' does not exist on type '{ parkedIntervalMs: number; movingIntervalMs: number; movingThresholdMph: number; }'.
-src/lib/mqtt-client.ts: error TS2339: Property 'source' does not exist on type 'AlertRule'.
 src/lib/telephony/adapters/ServerRestAdapter.ts: error TS2551: Property 'callId' does not exist on type '{ success: boolean; providerStatus?: string; databaseStatus?: string; active: boolean; callSid?: string; message?: string; }'. Did you mean 'callSid'?
 src/lib/totp.ts: error TS2769: No overload matches this call.
 src/pages/A2P10DlcCompliancePage.tsx: error TS2741: Property 'path' is missing in type '{ title: string; description: string; }' but required in type 'SeoProps'.

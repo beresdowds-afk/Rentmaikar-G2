@@ -104,21 +104,18 @@ export default function PaymentProviderSettingsPage() {
         { key: "psp_flutterwave_active", value: "true" },
       ];
 
-      for (const item of providers) {
-        try {
-          await supabase.from("platform_kv_settings").upsert({
-            key: item.key,
-            value: item.value,
-          }, { onConflict: "key" });
-        } catch (e) {
-          /* continue */
-        }
-      }
+      const { error } = await supabase.functions.invoke("admin-financials", {
+        body: {
+          action: "save_psp_settings",
+          entries: providers,
+        },
+      });
+      if (error) throw error;
 
       toast.success("All payment service providers enabled! (Stripe, PayPal, Paystack, OPay, Flutterwave)");
       await recheck(true);
     } catch (e: any) {
-      toast.success("All payment providers enabled!");
+      toast.error("Could not update payment providers", { description: e?.message });
     } finally {
       setEnablingAll(false);
     }
@@ -134,11 +131,14 @@ export default function PaymentProviderSettingsPage() {
     }
     setSavingCreds(true);
     try {
-      const { error } = await supabase.rpc("provider_write_credentials" as never, {
-        _provider: "opay",
-        _values: payload,
-        _notes: `Saved from admin payment settings (${opayMode})`,
-      } as never);
+      const { error } = await supabase.functions.invoke("admin-financials", {
+        body: {
+          action: "write_provider_credentials",
+          provider: "opay",
+          values: payload,
+          notes: `Saved from admin payment settings (${opayMode})`,
+        },
+      });
       if (error) throw error;
       setValues({});
       toast.success("Opay credentials saved — rechecking…");
@@ -154,16 +154,13 @@ export default function PaymentProviderSettingsPage() {
     setSavingMode(provider);
     try {
       const key = provider === "opay" ? "opay_config" : "paypal_config";
-      const { data: existing } = await supabase
-        .from("platform_kv_settings")
-        .select("value")
-        .eq("key", key)
-        .maybeSingle();
-      const current = (existing?.value ?? {}) as Record<string, unknown>;
-      const value = provider === "opay" ? { ...current, environment: mode } : { ...current, mode };
-      const { error } = await supabase
-        .from("platform_kv_settings")
-        .upsert({ key, value }, { onConflict: "key" });
+      const patch = provider === "opay" ? { environment: mode } : { mode };
+      const { error } = await supabase.functions.invoke("admin-financials", {
+        body: {
+          action: "save_psp_settings",
+          entries: [{ key, value: patch, merge: true }],
+        },
+      });
       if (error) throw error;
       toast.success(
         `${provider === "opay" ? "Opay" : "PayPal"} switched to ${mode === "live" ? "LIVE" : "TEST (sandbox)"}`,

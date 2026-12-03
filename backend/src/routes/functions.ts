@@ -115,11 +115,38 @@ function sendPayoutError(res: Response, fn: string, err: any) {
   return res.status(502).json({ ok: false, error: "Payout request failed" });
 }
 
+import {
+  FinancialHttpError,
+  activateSubscription,
+  checkPaymentHealth,
+  createPaystackRecipient,
+  getPaypalClientConfig,
+  getPspConfig,
+  getWalletSummary,
+  handleAdminFinancials,
+  handleBillingPortal,
+  handleNotifyWithdrawal,
+  handleProxyConsentManager,
+  handleWithdrawalAuthorizations,
+  managePayoutAccounts,
+  processRefund,
+  runPaymentPreflight,
+  runProcessDailyDebits,
+  runProcessPaymentDefaults,
+  runProcessPaymentUnlock,
+  runProviderBillingSync,
+  runReconcilePayments,
+  runReconcileRentalTerms,
+  runReconcileSettlements,
+  subscribeToPlan,
+} from "../services/financialAuthorityService";
+import type { AuthContext } from "../services/fileUploadService";
+
 /**
  * List of functions for which Cloud Run backend is the primary authoritative engine.
  * These are not dispatched upstream to Supabase Edge Functions (which return 404 or have latency).
  */
-const AUTHORITATIVE_BACKEND_FUNCTIONS = new Set([
+export const AUTHORITATIVE_BACKEND_FUNCTIONS = new Set([
   "send-outbound-email",
   "send-transactional-email",
   "send-email-reply",
@@ -196,6 +223,28 @@ const AUTHORITATIVE_BACKEND_FUNCTIONS = new Set([
   "initiate-paypal-payout",
   "reconcile-owner-payout",
   "initiate-paystack-transfer",
+  "create-paystack-recipient",
+  "manage-payout-accounts",
+  "withdrawal-authorizations",
+  "wallet-summary",
+  "payment-preflight",
+  "subscribe-to-plan",
+  "activate-subscription",
+  "billing-portal",
+  "proxy-consent-manager",
+  "get-psp-config",
+  "get-paypal-config",
+  "check-payment-health",
+  "notify-withdrawal",
+  "process-refund",
+  "admin-financials",
+  "reconcile-payments",
+  "reconcile-settlements",
+  "reconcile-rental-terms",
+  "process-daily-debits",
+  "process-payment-defaults",
+  "process-payment-unlock",
+  "provider-billing-sync",
   "persona-webhook",
   "send-inbox-reply",
   "driver-vehicle-command",
@@ -220,6 +269,598 @@ const AUTHORITATIVE_BACKEND_FUNCTIONS = new Set([
   "initiate-owner-withdrawal",
   "submit-vehicle-for-review",
 ]);
+
+export interface AuthoritativeFunctionResult {
+  status: number;
+  contentType?: string;
+  body: any;
+}
+
+function headerStr(headers: Record<string, any>, name: string): string {
+  const v = headers[name] ?? headers[name.toLowerCase()];
+  return String(Array.isArray(v) ? (v[0] ?? "") : (v ?? "")).trim();
+}
+
+function rawBodyStr(rawBody: Buffer | string | undefined): string {
+  if (Buffer.isBuffer(rawBody)) return rawBody.toString("utf8");
+  if (typeof rawBody === "string") return rawBody;
+  return "";
+}
+
+/**
+ * Single Cloud Run financial & billing authority dispatcher shared by
+ * `/api/functions/:functionName` and `/api/bridge/call`.
+ */
+export async function dispatchAuthoritativeFinancialFunction(opts: {
+  functionName: string;
+  method?: string;
+  body: any;
+  headers: Record<string, any>;
+  query?: Record<string, any>;
+  rawBody?: Buffer | string;
+  gatedCaller: AuthContext | null;
+}): Promise<AuthoritativeFunctionResult | null> {
+  const { functionName, method = "POST", body = {}, headers, query = {}, rawBody, gatedCaller } = opts;
+  const headerIdemKey = headerStr(headers, "idempotency-key") || headerStr(headers, "x-idempotency-key") || undefined;
+
+  try {
+    switch (functionName) {
+      case "create-paypal-order": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        const authority = await resolveCheckoutAuthority(getDbPool(), {
+          caller: gatedCaller,
+          provider: "paypal",
+          body,
+        });
+        const result = await createWithAuthoritativeAmount(
+          getDbPool(),
+          {
+            driverId: authority.driverId,
+            purpose: body.purpose,
+            rentalId: authority.rentalId,
+            invoiceId: body.invoiceId ?? body.invoice_id,
+            clientAmount: body.amount,
+            clientCurrency: body.currency,
+          },
+          (auth) =>
+            paymentService.createPayPalOrder(
+              {
+                amount: auth.amount,
+                currency: auth.currency,
+                rental_id: authority.rentalId ?? undefined,
+                vehicle_id: authority.vehicleId ?? undefined,
+                driver_id: authority.driverId,
+                owner_id: authority.ownerId ?? undefined,
+                payment_frequency: body.payment_frequency,
+                description: body.description,
+                purpose: body.purpose,
+                iot_device_order_id: body.iot_device_order_id,
+                return_url: body.return_url,
+                cancel_url: body.cancel_url,
+              },
+              { idempotency_key: headerIdemKey ?? body.idempotency_key ?? body.idempotencyKey },
+            ),
+        );
+        return { status: 200, body: result };
+      }
+
+      case "capture-paypal-order": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        const result = await paymentService.capturePayPalOrder(
+          {
+            order_id: body.order_id || body.orderId,
+            user_id: !gatedCaller.isAdmin ? gatedCaller.userId : body.user_id,
+          },
+          { isAdmin: Boolean(gatedCaller.isAdmin) },
+        );
+        return { status: 200, body: result };
+      }
+
+      case "paypal-webhook": {
+        try {
+          const result = await paymentService.handlePayPalWebhook(headers, rawBodyStr(rawBody));
+          return { status: 200, body: result };
+        } catch (err: any) {
+          const msg = String(err?.message || "");
+          if (/signature/i.test(msg) && !/not configured/i.test(msg)) {
+            return { status: 401, body: { received: false, error: "Invalid webhook signature" } };
+          }
+          if (/not configured|PAYPAL_MODE/i.test(msg)) {
+            return { status: 503, body: { received: false, error: "Webhook verification not configured" } };
+          }
+          if (/required|invalid paypal webhook/i.test(msg)) {
+            return { status: 400, body: { received: false, error: "Invalid webhook" } };
+          }
+          throw err;
+        }
+      }
+
+      case "create-paystack-transaction": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        const authority = await resolveCheckoutAuthority(getDbPool(), {
+          caller: gatedCaller,
+          provider: "paystack",
+          body,
+        });
+        const result = await createWithAuthoritativeAmount(
+          getDbPool(),
+          {
+            driverId: authority.driverId,
+            purpose: body.purpose,
+            rentalId: authority.rentalId,
+            invoiceId: body.invoiceId ?? body.invoice_id,
+            clientAmount: body.amount,
+            clientCurrency: body.currency,
+          },
+          (auth) =>
+            paymentService.createPaystackTransaction(
+              {
+                amount: auth.amount,
+                email: body.email,
+                currency: auth.currency,
+                rental_id: authority.rentalId ?? undefined,
+                vehicle_id: authority.vehicleId ?? undefined,
+                driver_id: authority.driverId,
+                owner_id: authority.ownerId ?? undefined,
+                purpose: body.purpose,
+                callback_url: body.callback_url,
+                metadata: body.metadata,
+              },
+              { idempotency_key: headerIdemKey ?? body.idempotency_key ?? body.idempotencyKey },
+            ),
+        );
+        return { status: 200, body: result };
+      }
+
+      case "verify-paystack-transaction": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        const reference = String(body.reference || query.reference || "").trim();
+        try {
+          const result = await paymentService.verifyPaystackTransaction(reference, {
+            callerId: gatedCaller.userId,
+            isAdmin: gatedCaller.isAdmin,
+          });
+          return { status: 200, body: result };
+        } catch (err: any) {
+          if (err?.message === "Forbidden") return { status: 403, body: { ok: false, error: "Forbidden" } };
+          if (/record not found/i.test(String(err?.message))) {
+            return { status: 404, body: { ok: false, error: "Transaction not found" } };
+          }
+          throw err;
+        }
+      }
+
+      case "paystack-webhook": {
+        try {
+          const result = await paymentService.handlePaystackWebhook(headers, rawBodyStr(rawBody));
+          return { status: 200, body: result };
+        } catch (err: any) {
+          const msg = String(err?.message || "");
+          if (/signature/i.test(msg)) return { status: 401, body: { received: false, error: "Invalid webhook signature" } };
+          if (/not configured/i.test(msg)) return { status: 503, body: { received: false, error: "Webhook verification not configured" } };
+          if (/required|invalid paystack webhook/i.test(msg)) return { status: 400, body: { received: false, error: "Invalid webhook" } };
+          throw err;
+        }
+      }
+
+      case "create-opay-order": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        const { createOpayOrder } = await import("../services/opayService");
+        const authority = await resolveCheckoutAuthority(getDbPool(), {
+          caller: gatedCaller,
+          provider: "opay",
+          body: {
+            driver_id: body.driverId ?? body.driver_id,
+            owner_id: body.ownerId ?? body.owner_id,
+            vehicle_id: body.vehicleId ?? body.vehicle_id,
+            rental_id: body.rentalId ?? body.rental_id,
+            currency: body.currency,
+          },
+        });
+        const result = await createWithAuthoritativeAmount(
+          getDbPool(),
+          {
+            driverId: authority.driverId,
+            purpose: body.purpose,
+            rentalId: authority.rentalId,
+            invoiceId: body.invoiceId ?? body.invoice_id,
+            clientAmount: body.amount,
+            clientCurrency: body.currency,
+          },
+          (auth) =>
+            createOpayOrder({
+              amount: auth.amount,
+              rentalId: authority.rentalId ?? undefined,
+              vehicleId: authority.vehicleId ?? undefined,
+              ownerId: authority.ownerId ?? undefined,
+              driverId: authority.driverId,
+              paymentFrequency: body.paymentFrequency,
+              description: body.description,
+              callbackUrl: body.callbackUrl,
+              returnUrl: body.returnUrl,
+              purpose: body.purpose,
+              iotDeviceId: body.iotDeviceId,
+              metadata: body.metadata,
+              idempotencyKey: headerIdemKey ?? body.idempotencyKey ?? body.idempotency_key,
+            }),
+        );
+        return { status: 200, body: result };
+      }
+
+      case "verify-opay-order": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        const reference = String(body.reference || "").trim();
+        if (!reference) return { status: 400, body: { ok: false, error: "reference is required" } };
+        const { verifyOpayOrder } = await import("../services/opayService");
+        try {
+          const result = await verifyOpayOrder(reference, gatedCaller.userId, Boolean(gatedCaller.isAdmin));
+          return { status: 200, body: result };
+        } catch (err: any) {
+          return { status: err?.message === "Forbidden" ? 403 : 502, body: { ok: false, error: err?.message || "OPay verification failed" } };
+        }
+      }
+
+      case "opay-webhook": {
+        try {
+          const { handleOpayWebhook } = await import("../services/opayService");
+          const result = await handleOpayWebhook(headers, rawBodyStr(rawBody));
+          return { status: 200, body: result };
+        } catch (err: any) {
+          if (String(err?.message || "").toLowerCase().includes("invalid opay webhook signature")) {
+            return { status: 401, body: { received: false, error: "Invalid webhook signature" } };
+          }
+          return { status: 500, body: { received: false, error: err?.message || "OPay webhook processing failed" } };
+        }
+      }
+
+      case "proxy-create-payment": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        const proxyId = body.proxyAccountId ?? body.proxy_account_id;
+        if (!proxyId) return { status: 400, body: { ok: false, error: "proxyAccountId required" } };
+        const provider = String(body.provider || "");
+        if (!["paystack", "paypal", "opay"].includes(provider)) {
+          return { status: 400, body: { ok: false, error: "Unsupported provider" } };
+        }
+        const pool = getDbPool();
+        const proxyRes = await pool.query(
+          `SELECT id, driver_id, proxy_email, status, consent_status, identity_status
+             FROM public.driver_proxy_billing_accounts WHERE id = $1 LIMIT 1`,
+          [proxyId],
+        );
+        const proxy = proxyRes.rows[0];
+        if (!proxy || proxy.driver_id !== gatedCaller.userId) {
+          return { status: 404, body: { ok: false, error: "Proxy account not found" } };
+        }
+        if (proxy.status !== "active" && proxy.status !== "awaiting_card") {
+          return { status: 409, body: { ok: false, error: "Proxy account is not active" } };
+        }
+        if (proxy.consent_status !== "signed" || proxy.identity_status !== "verified") {
+          return { status: 409, body: { ok: false, error: "Proxy consent and identity verification required" } };
+        }
+        const authority = await resolveCheckoutAuthority(pool, {
+          caller: { userId: gatedCaller.userId, isAdmin: false },
+          provider: provider as any,
+          body: { rental_id: body.rentalId ?? body.rental_id, currency: body.currency },
+        });
+        const metadata = { ...(body.metadata || {}), proxy_account_id: proxy.id, paid_by_proxy: true };
+        const result = await createWithAuthoritativeAmount(
+          pool,
+          {
+            driverId: authority.driverId,
+            purpose: body.purpose,
+            rentalId: authority.rentalId,
+            invoiceId: body.invoiceId ?? body.invoice_id,
+            clientAmount: body.amount,
+            clientCurrency: body.currency,
+          },
+          async (auth) => {
+            if (provider === "paystack") {
+              return paymentService.createPaystackTransaction(
+                {
+                  amount: auth.amount,
+                  email: proxy.proxy_email,
+                  currency: auth.currency,
+                  rental_id: authority.rentalId ?? undefined,
+                  vehicle_id: authority.vehicleId ?? undefined,
+                  driver_id: authority.driverId,
+                  owner_id: authority.ownerId ?? undefined,
+                  purpose: body.purpose,
+                  callback_url: body.callback_url,
+                  metadata,
+                },
+                { idempotency_key: headerIdemKey ?? body.idempotency_key ?? body.idempotencyKey },
+              );
+            }
+            if (provider === "paypal") {
+              return paymentService.createPayPalOrder(
+                {
+                  amount: auth.amount,
+                  currency: auth.currency,
+                  rental_id: authority.rentalId ?? undefined,
+                  vehicle_id: authority.vehicleId ?? undefined,
+                  driver_id: authority.driverId,
+                  owner_id: authority.ownerId ?? undefined,
+                  description: body.description,
+                  purpose: body.purpose,
+                },
+                { idempotency_key: headerIdemKey ?? body.idempotency_key ?? body.idempotencyKey },
+              );
+            }
+            const { createOpayOrder } = await import("../services/opayService");
+            return createOpayOrder({
+              amount: auth.amount,
+              rentalId: authority.rentalId ?? undefined,
+              vehicleId: authority.vehicleId ?? undefined,
+              ownerId: authority.ownerId ?? undefined,
+              driverId: authority.driverId,
+              description: body.description,
+              callbackUrl: body.callbackUrl,
+              returnUrl: body.returnUrl,
+              purpose: body.purpose,
+              metadata,
+              idempotencyKey: headerIdemKey,
+            });
+          },
+        );
+        return { status: 200, body: result };
+      }
+
+      case "create-paystack-recipient": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        return { status: 200, body: await createPaystackRecipient(gatedCaller, body) };
+      }
+
+      case "manage-payout-accounts": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        return { status: 200, body: await managePayoutAccounts(gatedCaller, body) };
+      }
+
+      case "withdrawal-authorizations": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        return { status: 200, body: await handleWithdrawalAuthorizations(gatedCaller, body) };
+      }
+
+      case "wallet-summary": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        const currency = body?.currency ? String(body.currency) : null;
+        return { status: 200, body: await getWalletSummary(gatedCaller, currency) };
+      }
+
+      case "payment-preflight": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        return { status: 200, body: await runPaymentPreflight(gatedCaller, body) };
+      }
+
+      case "subscribe-to-plan": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        return { status: 200, body: await subscribeToPlan(gatedCaller, body, headerIdemKey) };
+      }
+
+      case "activate-subscription": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        return { status: 200, body: await activateSubscription(gatedCaller, body) };
+      }
+
+      case "billing-portal": {
+        const isService = verifyCronSecret(headers);
+        if (!gatedCaller && !isService) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        const result = await handleBillingPortal(gatedCaller, isService, body);
+        return { status: result.status, contentType: result.contentType, body: result.body };
+      }
+
+      case "proxy-consent-manager": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        return {
+          status: 200,
+          body: await handleProxyConsentManager(gatedCaller, body, {
+            clientIp: headerStr(headers, "x-forwarded-for"),
+            userAgent: headerStr(headers, "user-agent"),
+            idempotencyKey: headerIdemKey,
+          }),
+        };
+      }
+
+      case "get-psp-config": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        return { status: 200, body: await getPspConfig() };
+      }
+
+      case "get-paypal-config": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        return { status: 200, body: await getPaypalClientConfig() };
+      }
+
+      case "check-payment-health": {
+        return { status: 200, body: await checkPaymentHealth() };
+      }
+
+      case "notify-withdrawal": {
+        return { status: 200, body: await handleNotifyWithdrawal(body, gatedCaller) };
+      }
+
+      case "process-refund": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        return { status: 200, body: await processRefund(gatedCaller, body, headerIdemKey) };
+      }
+
+      case "admin-financials": {
+        if (!gatedCaller) return { status: 401, body: { ok: false, error: "Authentication required" } };
+        return { status: 200, body: await handleAdminFinancials(gatedCaller, body) };
+      }
+
+      case "owner-withdrawal-data": {
+        const caller =
+          gatedCaller ||
+          (await authenticateCaller(headerStr(headers, "authorization")).catch((e: any) => {
+            const err: any = new Error(e?.message || "Authentication required");
+            err.statusCode = e?.statusCode || 401;
+            throw err;
+          }));
+        const requested = String(body.owner_id || body.ownerId || body.userId || "").trim();
+        if (requested && !isResourceOwner(caller, requested)) {
+          return { status: 403, body: { error: "Forbidden" } };
+        }
+        const ownerId = requested || caller.userId;
+        const currency = body.currency || "USD";
+        const data = await paymentService.getOwnerWithdrawalData(ownerId, currency);
+        return { status: 200, body: { ok: true, ...data } };
+      }
+
+      case "initiate-paystack-transfer": {
+        try {
+          const { ownerId } = await authenticateSelfWithdrawalCaller(headers, body.owner_id || body.ownerId || body.userId);
+          const result = await paymentService.processOwnerPayout({
+            owner_id: ownerId,
+            amount: Number(body.amount),
+            currency: String(body.currency || "NGN").toUpperCase(),
+            payout_account_id: body.payout_account_id || body.payoutAccountId,
+            authorization_id: body.authorization_id || body.authorizationId,
+            provider: "paystack",
+            note: body.note || body.reason,
+            idempotency_key: resolveIdempotencyKey(headers, body),
+          });
+          return { status: 200, body: { ok: true, ...result } };
+        } catch (err: any) {
+          if (err instanceof PayoutError) {
+            return { status: err.statusCode, body: { ok: false, code: err.code, error: err.message } };
+          }
+          return { status: 502, body: { ok: false, error: err?.message || "Paystack payout failed" } };
+        }
+      }
+
+      case "initiate-paypal-payout": {
+        try {
+          const { ownerId } = await authenticateSelfWithdrawalCaller(headers, body.owner_id || body.user_id);
+          const result = await paymentService.processPayPalOwnerPayout({
+            owner_id: ownerId,
+            amount: Number(body.amount),
+            currency: String(body.currency || "USD").toUpperCase(),
+            payout_account_id: body.payout_account_id || body.payoutAccountId,
+            authorization_id: body.authorization_id || body.authorizationId,
+            note: body.note,
+            idempotency_key: resolveIdempotencyKey(headers, body),
+          });
+          return { status: 200, body: { ok: true, ...result } };
+        } catch (err: any) {
+          if (err instanceof PayoutError) {
+            return { status: err.statusCode, body: { ok: false, code: err.code, error: err.message } };
+          }
+          return { status: 502, body: { ok: false, error: err?.message || "PayPal payout failed" } };
+        }
+      }
+
+      case "initiate-owner-withdrawal": {
+        try {
+          const provider = String(body.provider || "paypal").toLowerCase();
+          if (provider !== "paypal" && provider !== "paystack") {
+            return { status: 400, body: { ok: false, error: `Unsupported payout provider: ${provider}` } };
+          }
+          const { ownerId } = await authenticateSelfWithdrawalCaller(headers, body.owner_id || body.ownerId || body.userId);
+          const result = await paymentService.processOwnerPayout({
+            owner_id: ownerId,
+            amount: Number(body.amount),
+            currency: String(body.currency || (provider === "paystack" ? "NGN" : "USD")).toUpperCase(),
+            payout_account_id: body.payout_account_id || body.payoutAccountId,
+            authorization_id: body.authorization_id || body.authorizationId,
+            provider,
+            note: body.note,
+            idempotency_key: resolveIdempotencyKey(headers, body),
+          });
+          return { status: 200, body: { ok: true, ...result } };
+        } catch (err: any) {
+          if (err instanceof PayoutError) {
+            return { status: err.statusCode, body: { ok: false, code: err.code, error: err.message } };
+          }
+          return { status: 502, body: { ok: false, error: err?.message || "Owner withdrawal failed" } };
+        }
+      }
+
+      case "process-owner-payouts": {
+        try {
+          if (!verifyCronSecret(headers) && !gatedCaller?.isAdmin) {
+            return { status: 401, body: { ok: false, error: "Unauthorized" } };
+          }
+          const result = await paymentService.executeWeeklyOwnerPayout(
+            String(body.payout_id || body.payoutId || ""),
+            body.note,
+          );
+          return { status: 200, body: { ok: true, ...result } };
+        } catch (err: any) {
+          if (err instanceof PayoutError) {
+            return { status: err.statusCode, body: { ok: false, code: err.code, error: err.message } };
+          }
+          return { status: 502, body: { ok: false, error: err?.message || "Payout processing failed" } };
+        }
+      }
+
+      case "reconcile-owner-payout": {
+        try {
+          if (!gatedCaller?.isAdmin) {
+            await requireAdminCaller(headers);
+          }
+          const result = await paymentService.reconcileOwnerPayout(String(body.payout_id || body.payoutId || ""));
+          return { status: 200, body: { ok: true, ...result } };
+        } catch (err: any) {
+          if (err instanceof PayoutError) {
+            return { status: err.statusCode, body: { ok: false, code: err.code, error: err.message } };
+          }
+          return { status: 502, body: { ok: false, error: err?.message || "Payout reconciliation failed" } };
+        }
+      }
+
+      case "billing-reconciliation": {
+        const limit = Math.min(Number(body?.limit || 500), 1000);
+        const pool = getDbPool();
+        const bRes = await pool.query(
+          `SELECT * FROM public.billing_reconciliation_view ORDER BY created_at DESC LIMIT $1`,
+          [limit],
+        );
+        return { status: 200, body: { ok: true, rows: bRes.rows } };
+      }
+
+      case "reconcile-payments":
+        return {
+          status: 200,
+          body: await runReconcilePayments(gatedCaller ? `admin:${gatedCaller.userId}` : "cron"),
+        };
+
+      case "reconcile-settlements":
+        return { status: 200, body: await runReconcileSettlements(gatedCaller, body) };
+
+      case "reconcile-rental-terms":
+        return { status: 200, body: await runReconcileRentalTerms(body) };
+
+      case "process-daily-debits":
+        return { status: 200, body: await runProcessDailyDebits() };
+
+      case "process-payment-defaults":
+        return { status: 200, body: await runProcessPaymentDefaults() };
+
+      case "process-payment-unlock":
+        return { status: 200, body: await runProcessPaymentUnlock(body) };
+
+      case "provider-billing-sync":
+        return { status: 200, body: await runProviderBillingSync(gatedCaller, body) };
+
+      default:
+        return null;
+    }
+  } catch (err: any) {
+    if (err instanceof FinancialHttpError) {
+      return { status: err.status, body: { ok: false, code: err.code, error: err.message } };
+    }
+    if (err instanceof PaymentAuthorityError) {
+      return { status: err.status, body: { ok: false, error: err.message } };
+    }
+    if (err instanceof PayoutError) {
+      return { status: err.statusCode, body: { ok: false, code: err.code, error: err.message } };
+    }
+    if (err?.statusCode) {
+      return { status: Number(err.statusCode), body: { ok: false, error: err.message || "Request failed" } };
+    }
+    throw err;
+  }
+}
 
 const EDGE_ONLY_SMS_FUNCTIONS = new Set([
   "send-sms-notification",
@@ -506,6 +1147,23 @@ functionsRouter.all(
     }
   }
   try {
+    const financialResult = await dispatchAuthoritativeFinancialFunction({
+      functionName,
+      method: req.method,
+      body,
+      headers: req.headers as Record<string, any>,
+      query: req.query as Record<string, any>,
+      rawBody: (req as any).rawBody,
+      gatedCaller,
+    });
+    if (financialResult !== null) {
+      if (financialResult.contentType) {
+        res.setHeader("Content-Type", financialResult.contentType);
+        return res.status(financialResult.status).send(financialResult.body);
+      }
+      return res.status(financialResult.status).json(financialResult.body);
+    }
+
     switch (functionName) {
       case "reprocess-sms-dlq": {
         const batchSize = Math.max(1, Math.min(100, Number(body.batchSize || body.limit) || 25));
@@ -1581,435 +2239,6 @@ functionsRouter.all(
         return res.status(200).json(result);
       }
 
-      // -----------------------------------------------------------------
-      // Payment & Financial Settlement Authoritative Handlers
-      // -----------------------------------------------------------------
-      case "create-paypal-order": {
-        if (!gatedCaller) return res.status(401).json({ ok: false, error: "Authentication required" });
-        const authority = await resolveCheckoutAuthority(getDbPool(), {
-          caller: gatedCaller,
-          provider: "paypal",
-          body,
-        });
-        const result = await createWithAuthoritativeAmount(getDbPool(), {
-          driverId: authority.driverId, purpose: body.purpose, rentalId: authority.rentalId,
-          invoiceId: body.invoiceId ?? body.invoice_id, clientAmount: body.amount, clientCurrency: body.currency,
-        }, (auth) => paymentService.createPayPalOrder({
-          amount: auth.amount,
-          currency: auth.currency,
-          rental_id: authority.rentalId ?? undefined,
-          vehicle_id: authority.vehicleId ?? undefined,
-          driver_id: authority.driverId,
-          owner_id: authority.ownerId ?? undefined,
-          payment_frequency: body.payment_frequency,
-          description: body.description,
-          purpose: body.purpose,
-          iot_device_order_id: body.iot_device_order_id,
-        }));
-        return res.status(200).json(result);
-      }
-
-      case "capture-paypal-order": {
-        const result = await paymentService.capturePayPalOrder({
-          order_id: body.order_id,
-          user_id: gatedCaller && !gatedCaller.isAdmin ? gatedCaller.userId : body.user_id,
-        }, { isAdmin: Boolean(gatedCaller?.isAdmin) });
-        return res.status(200).json(result);
-      }
-
-      case "paypal-webhook": {
-        const rawPaypalBody = Buffer.isBuffer((req as any).rawBody) ? (req as any).rawBody.toString("utf8") : "";
-        try {
-          const result = await paymentService.handlePayPalWebhook(req.headers as Record<string, string>, rawPaypalBody);
-          return res.status(200).json(result);
-        } catch (err: any) {
-          const msg = String(err?.message || "");
-          if (/signature/i.test(msg) && !/not configured/i.test(msg)) return res.status(401).json({ received: false, error: "Invalid webhook signature" });
-          if (/not configured|PAYPAL_MODE/i.test(msg)) return res.status(503).json({ received: false, error: "Webhook verification not configured" });
-          if (/required|invalid paypal webhook/i.test(msg)) return res.status(400).json({ received: false, error: "Invalid webhook" });
-          throw err;
-        }
-      }
-
-      case "create-paystack-transaction": {
-        if (!gatedCaller) return res.status(401).json({ ok: false, error: "Authentication required" });
-        const authority = await resolveCheckoutAuthority(getDbPool(), {
-          caller: gatedCaller,
-          provider: "paystack",
-          body,
-        });
-        const result = await createWithAuthoritativeAmount(getDbPool(), {
-          driverId: authority.driverId, purpose: body.purpose, rentalId: authority.rentalId,
-          invoiceId: body.invoiceId ?? body.invoice_id, clientAmount: body.amount, clientCurrency: body.currency,
-        }, (auth) => paymentService.createPaystackTransaction({
-          amount: auth.amount,
-          email: body.email,
-          currency: auth.currency,
-          rental_id: authority.rentalId ?? undefined,
-          vehicle_id: authority.vehicleId ?? undefined,
-          driver_id: authority.driverId,
-          owner_id: authority.ownerId ?? undefined,
-          purpose: body.purpose,
-          callback_url: body.callback_url,
-          metadata: body.metadata,
-        }));
-        return res.status(200).json(result);
-      }
-
-      case "verify-paystack-transaction": {
-        const reference = body.reference || String(req.query.reference || "");
-        if (!gatedCaller) return res.status(401).json({ ok: false, error: "Authentication required" });
-        const result = await paymentService.verifyPaystackTransaction(reference, {
-          callerId: gatedCaller.userId,
-          isAdmin: gatedCaller.isAdmin,
-        });
-        return res.status(200).json(result);
-      }
-
-      case "paystack-webhook": {
-        const rawPaystackBody = Buffer.isBuffer((req as any).rawBody) ? (req as any).rawBody.toString("utf8") : "";
-        try {
-          const result = await paymentService.handlePaystackWebhook(req.headers as Record<string, string>, rawPaystackBody);
-          return res.status(200).json(result);
-        } catch (err: any) {
-          const msg = String(err?.message || "");
-          if (/signature/i.test(msg)) return res.status(401).json({ received: false, error: "Invalid webhook signature" });
-          if (/not configured/i.test(msg)) return res.status(503).json({ received: false, error: "Webhook verification not configured" });
-          if (/required|invalid paystack webhook/i.test(msg)) return res.status(400).json({ received: false, error: "Invalid webhook" });
-          throw err;
-        }
-      }
-
-      case "create-opay-order": {
-  try {
-    const authHeader =
-      req.headers.authorization || "";
-
-    if (!authHeader.startsWith("Bearer ")) {
-      return res.status(401).json({
-        ok: false,
-        error: "Authentication required",
-      });
-    }
-
-    const token =
-      authHeader.slice("Bearer ".length);
-
-    const supabase =
-      supabaseBackendService.getAdminClient();
-
-    const {
-      data: userData,
-      error: userError,
-    } =
-      await supabase.auth.getUser(token);
-
-    if (
-      userError ||
-      !userData?.user
-    ) {
-      return res.status(401).json({
-        ok: false,
-        error: "Unauthenticated",
-      });
-    }
-
-    const {
-      createOpayOrder,
-    } = await import(
-      "../services/opayService"
-    );
-
-    const authority = await resolveCheckoutAuthority(getDbPool(), {
-      caller: {
-        userId: userData.user.id,
-        isAdmin: Boolean(gatedCaller?.isAdmin),
-      },
-      provider: "opay",
-      body: {
-        driver_id: body.driverId,
-        owner_id: body.ownerId,
-        vehicle_id: body.vehicleId,
-        rental_id: body.rentalId,
-        currency: body.currency,
-      },
-    });
-
-    const result = await createWithAuthoritativeAmount(getDbPool(), {
-      driverId: authority.driverId, purpose: body.purpose, rentalId: authority.rentalId,
-      invoiceId: body.invoiceId ?? body.invoice_id, clientAmount: body.amount, clientCurrency: body.currency,
-    }, (auth) =>
-      createOpayOrder({
-        amount: auth.amount,
-        rentalId: authority.rentalId ?? undefined,
-        vehicleId: authority.vehicleId ?? undefined,
-        ownerId: authority.ownerId ?? undefined,
-        driverId: authority.driverId,
-        paymentFrequency:
-          body.paymentFrequency,
-        description:
-          body.description,
-        callbackUrl:
-          body.callbackUrl,
-        returnUrl:
-          body.returnUrl,
-        purpose:
-          body.purpose,
-        iotDeviceId:
-          body.iotDeviceId,
-        metadata:
-          body.metadata,
-        idempotencyKey:
-          req.headers[
-            "idempotency-key"
-          ] as string | undefined,
-      }));
-
-    return res.status(200).json(result);
-  } catch (err: any) {
-    console.error(
-      "[Backend Functions] create-opay-order failed",
-      err,
-    );
-
-    if (err instanceof PaymentAuthorityError) {
-      return res.status(err.status).json({ ok: false, error: err.message });
-    }
-
-    return res.status(502).json({
-      ok: false,
-      error:
-        err?.message ||
-        "OPay order creation failed",
-    });
-  }
-}
-
-      case "verify-opay-order": {
-  try {
-    const authHeader =
-      req.headers.authorization || "";
-
-    if (!authHeader.startsWith("Bearer ")) {
-      return res.status(401).json({
-        ok: false,
-        error: "Authentication required",
-      });
-    }
-
-    const token =
-      authHeader.slice("Bearer ".length);
-
-    const supabase =
-      supabaseBackendService.getAdminClient();
-
-    const {
-      data: userData,
-      error: userError,
-    } =
-      await supabase.auth.getUser(token);
-
-    if (
-      userError ||
-      !userData?.user
-    ) {
-      return res.status(401).json({
-        ok: false,
-        error: "Unauthenticated",
-      });
-    }
-
-    const reference =
-      String(body.reference || "").trim();
-
-    if (!reference) {
-      return res.status(400).json({
-        ok: false,
-        error: "reference is required",
-      });
-    }
-
-    const {
-      verifyOpayOrder,
-    } = await import(
-      "../services/opayService"
-    );
-
-    const result =
-      await verifyOpayOrder(
-        reference,
-        userData.user.id,
-        Boolean(gatedCaller?.isAdmin),
-      );
-
-    return res.status(200).json(result);
-  } catch (err: any) {
-    console.error(
-      "[Backend Functions] verify-opay-order failed",
-      err,
-    );
-
-    const status =
-      err?.message === "Forbidden"
-        ? 403
-        : 502;
-
-    return res.status(status).json({
-      ok: false,
-      error:
-        err?.message ||
-        "OPay verification failed",
-    });
-  }
-}
-
-      case "opay-webhook": {
-  try {
-    const {
-      handleOpayWebhook,
-    } = await import(
-      "../services/opayService"
-    );
-
-    const rawBody = Buffer.isBuffer((req as any).rawBody)
-      ? (req as any).rawBody.toString("utf8")
-      : "";
-
-    const result =
-      await handleOpayWebhook(
-        req.headers as Record<string, any>,
-        rawBody,
-      );
-
-    return res.status(200).json(result);
-  } catch (err: any) {
-    console.error(
-      "[Backend Functions] opay-webhook failed",
-      err,
-    );
-
-    if (
-      String(err?.message || "")
-        .toLowerCase()
-        .includes("invalid opay webhook signature")
-    ) {
-      return res.status(401).json({
-        received: false,
-        error: "Invalid webhook signature",
-      });
-    }
-
-    return res.status(500).json({
-      received: false,
-      error:
-        err?.message ||
-        "OPay webhook processing failed",
-    });
-  }
-      }
-      case "initiate-paystack-transfer": {
-  try {
-    const edgeResult =
-      await supabaseBackendService.invokeEdgeFunction(
-        "initiate-paystack-transfer",
-        body,
-        {
-          userToken: clientAuth,
-          method: "POST",
-          headers: {
-            ...(req.headers["x-client-info"]
-              ? {
-                  "x-client-info": String(
-                    req.headers["x-client-info"]
-                  ),
-                }
-              : {}),
-            ...(req.headers["idempotency-key"] ||
-            req.headers["x-idempotency-key"]
-              ? {
-                  "idempotency-key": String(
-                    req.headers["idempotency-key"] ||
-                      req.headers["x-idempotency-key"]
-                  ),
-                }
-              : {}),
-          },
-          timeoutMs: 120000,
-        }
-      );
-
-    return res
-      .status(edgeResult.status)
-      .json(edgeResult.data ?? {});
-  } catch (err: any) {
-    console.error(
-      "[Backend Functions] initiate-paystack-transfer failed:",
-      err
-    );
-
-    return res.status(502).json({
-      ok: false,
-      success: false,
-      error:
-        err?.message ||
-        "Paystack transfer request failed",
-    });
-  }
-}
-
-case "initiate-paypal-payout": {
-  try {
-    // Self-withdrawal: the owner is the authenticated caller, never the body.
-    const { ownerId } = await authenticateSelfWithdrawalCaller(
-      req.headers,
-      body.owner_id || body.user_id,
-    );
-
-    const result = await paymentService.processPayPalOwnerPayout({
-      owner_id: ownerId,
-      amount: Number(body.amount),
-      currency: String(body.currency || "USD").toUpperCase(),
-      payout_account_id: body.payout_account_id || body.payoutAccountId,
-      authorization_id: body.authorization_id || body.authorizationId,
-      note: body.note,
-      idempotency_key: resolveIdempotencyKey(req.headers, body),
-    });
-
-    return res.status(200).json({ ok: true, ...result });
-  } catch (err: any) {
-    return sendPayoutError(res, "initiate-paypal-payout", err);
-  }
-}
-
-case "process-owner-payouts": {
-  // Weekly bulk worker entry point: cron secret only. It executes an
-  // existing, admin-approved weekly_bulk payout; it never creates payouts.
-  try {
-    if (!verifyCronSecret(req.headers)) {
-      return res.status(401).json({ ok: false, error: "Unauthorized" });
-    }
-    const result = await paymentService.executeWeeklyOwnerPayout(
-      String(body.payout_id || body.payoutId || ""),
-      body.note,
-    );
-    return res.status(200).json({ ok: true, ...result });
-  } catch (err: any) {
-    return sendPayoutError(res, "process-owner-payouts", err);
-  }
-}
-
-case "reconcile-owner-payout": {
-  try {
-    await requireAdminCaller(req.headers);
-    const result = await paymentService.reconcileOwnerPayout(
-      String(body.payout_id || body.payoutId || ""),
-    );
-    return res.status(200).json({ ok: true, ...result });
-  } catch (err: any) {
-    return sendPayoutError(res, "reconcile-owner-payout", err);
-  }
-}
-
       case "persona-create-inquiry": {
         // Inquiries are created only by the real Persona-backed edge function,
         // which persists them for webhook correlation. Never fabricate one here.
@@ -2020,79 +2249,6 @@ case "reconcile-owner-payout": {
         const result = await personaWebhookService.handle(req);
         return res.status(result.status).json(result.body);
       }
-
-      case "billing-reconciliation": {
-        const limit = Math.min(Number(body?.limit || 500), 1000);
-        const pool = getDbPool();
-        try {
-          const bRes = await pool.query(
-            `SELECT * FROM public.billing_reconciliation_view ORDER BY created_at DESC LIMIT $1`,
-            [limit]
-          );
-          return res.status(200).json({ ok: true, rows: bRes.rows });
-        } catch (err: any) {
-          const { data, error } = await supabaseBackendService
-            .getAdminClient()
-            .from("billing_reconciliation_view")
-            .select("*")
-            .order("created_at", { ascending: false })
-            .limit(limit);
-          if (error) {
-            return res.status(500).json({ error: error.message, rows: [] });
-          }
-          return res.status(200).json({ ok: true, rows: data ?? [] });
-        }
-      }
-
-      case "owner-withdrawal-data": {
-        // Identity comes from the verified bearer token; admins may read on behalf of an owner.
-        const caller = await authenticateCaller(
-          String(req.headers["authorization"] || ""),
-        ).catch((e: any) => {
-          const err: any = new Error(e?.message || "Authentication required");
-          err.statusCode = e?.statusCode || 401;
-          throw err;
-        });
-        const requested = String(body.owner_id || body.ownerId || body.userId || "").trim();
-        if (requested && !isResourceOwner(caller, requested)) {
-          return res.status(403).json({ error: "Forbidden" });
-        }
-        const ownerId = requested || caller.userId;
-        const currency = body.currency || "USD";
-        const data = await paymentService.getOwnerWithdrawalData(ownerId, currency);
-        return res.status(200).json({ ok: true, ...data });
-      }
-
-      case "initiate-owner-withdrawal": {
-  try {
-    const provider = String(body.provider || "paypal").toLowerCase();
-    if (provider !== "paypal") {
-      return res.status(400).json({
-        ok: false,
-        error: `Unsupported payout provider: ${provider}`,
-      });
-    }
-
-    const { ownerId } = await authenticateSelfWithdrawalCaller(
-      req.headers,
-      body.owner_id || body.ownerId || body.userId,
-    );
-
-    const result = await paymentService.processPayPalOwnerPayout({
-      owner_id: ownerId,
-      amount: Number(body.amount),
-      currency: String(body.currency || "USD").toUpperCase(),
-      payout_account_id: body.payout_account_id || body.payoutAccountId,
-      authorization_id: body.authorization_id || body.authorizationId,
-      note: body.note,
-      idempotency_key: resolveIdempotencyKey(req.headers, body),
-    });
-
-    return res.status(200).json({ ok: true, ...result });
-  } catch (err: any) {
-    return sendPayoutError(res, "initiate-owner-withdrawal", err);
-  }
-}
 
       case "submit-vehicle-for-review": {
         const vehicleId = body.vehicleId || body.vehicle_id;
@@ -2293,37 +2449,120 @@ case "reconcile-owner-payout": {
       }
 
       case "send-agreement-email": {
-        const { agreementId, driverEmail, driverName, ownerEmail, ownerName, vehicleInfo } = body || {};
+        const { agreementId, driverEmail, driverName, ownerEmail, ownerName, vehicleInfo, region: claimedRegion } = body || {};
+        const {
+          resolveAuthoritativeRegionalContext,
+          loadAllowedRegions,
+          canonicalizeRegion,
+          auditRegionalAccessEvent,
+        } = await import("../services/regionalAuthority");
+
+        const pool = getDbPool();
+        const rawAuth = String(req.headers.authorization || "").trim();
+        const caller = rawAuth ? await authenticateCaller(rawAuth).catch(() => null) : null;
+        const regionalCtx = await resolveAuthoritativeRegionalContext(pool, caller, req);
+        const allowedRegions = regionalCtx.allowedRegions.length > 0
+          ? regionalCtx.allowedRegions
+          : await loadAllowedRegions(pool);
+
+        let authoritativeRegion: string | null = null;
+        if (agreementId && typeof agreementId === "string") {
+          try {
+            const agrRes = await pool.query<{ vehicle_country: string | null; owner_region: string | null }>(
+              `SELECT v.country AS vehicle_country, p.preferred_country AS owner_region
+                 FROM public.rental_agreements ra
+                 LEFT JOIN public.vehicles v ON v.id = ra.vehicle_id
+                 LEFT JOIN public.profiles p ON p.user_id = ra.owner_id
+                WHERE ra.id::text = $1
+                LIMIT 1`,
+              [agreementId]
+            );
+            const row = agrRes.rows[0];
+            if (row) {
+              authoritativeRegion =
+                canonicalizeRegion(row.vehicle_country, allowedRegions) ||
+                canonicalizeRegion(row.owner_region, allowedRegions);
+            }
+          } catch {
+            // Fall through to caller authoritative region check if table/column unavailable in test env
+          }
+        }
+
+        const normalizedClaimed = canonicalizeRegion(
+          typeof claimedRegion === "string" ? claimedRegion : null,
+          allowedRegions
+        );
+        if (
+          authoritativeRegion &&
+          regionalCtx.authorizedRegion &&
+          !regionalCtx.isMultiRegionAdmin &&
+          authoritativeRegion.toLowerCase() !== regionalCtx.authorizedRegion.toLowerCase()
+        ) {
+          await auditRegionalAccessEvent(pool, regionalCtx, {
+            action: "cross_region_access_denied",
+            resourceType: "agreement_email",
+            resourceId: String(agreementId || ""),
+            resourceRegion: authoritativeRegion,
+            attemptedRegion: normalizedClaimed ?? authoritativeRegion,
+          });
+          return res.status(404).json({ ok: false, success: false, error: "Agreement not found" });
+        }
+
+        if (
+          normalizedClaimed &&
+          !regionalCtx.isMultiRegionAdmin &&
+          ((authoritativeRegion && normalizedClaimed.toLowerCase() !== authoritativeRegion.toLowerCase()) ||
+            (regionalCtx.authorizedRegion &&
+              normalizedClaimed.toLowerCase() !== regionalCtx.authorizedRegion.toLowerCase()))
+        ) {
+          await auditRegionalAccessEvent(pool, regionalCtx, {
+            action: "cross_region_mutation_denied",
+            resourceType: "agreement_email",
+            resourceId: String(agreementId || ""),
+            resourceRegion: authoritativeRegion ?? regionalCtx.authorizedRegion,
+            attemptedRegion: normalizedClaimed,
+          });
+          return res.status(403).json({ ok: false, success: false, error: "Forbidden regional agreement dispatch" });
+        }
+
+        const effectiveRegion =
+          authoritativeRegion ||
+          regionalCtx.authorizedRegion ||
+          (regionalCtx.isMultiRegionAdmin ? normalizedClaimed : null);
+
         const { sendEmailViaResend } = await import("../services/emailService");
         const dispatches: Array<Record<string, unknown>> = [];
         const safeVehicle = escapeEmailHtml(String(vehicleInfo || "the designated vehicle"));
         const safeAgreementId = escapeEmailHtml(String(agreementId || "N/A"));
+        const safeRegion = effectiveRegion ? escapeEmailHtml(effectiveRegion) : null;
+        const regionNotice = safeRegion ? `<p><strong>Region:</strong> ${safeRegion}</p>` : "";
 
         if (driverEmail) {
           const driverRes = await sendEmailViaResend({
             to: driverEmail,
             subject: `Countersigned Rental Agreement Complete: ${String(vehicleInfo || "Vehicle")}`,
-            html: `<h2>RentMaikar Legal Agreement Execution Notice</h2><p>Dear ${escapeEmailHtml(String(driverName || "Driver"))},</p><p>Your vehicle rental agreement for <strong>${safeVehicle}</strong> has been formally signed and completed.</p><p><strong>Agreement ID:</strong> <code>${safeAgreementId}</code></p>`,
+            html: `<h2>RentMaikar Legal Agreement Execution Notice</h2><p>Dear ${escapeEmailHtml(String(driverName || "Driver"))},</p><p>Your vehicle rental agreement for <strong>${safeVehicle}</strong> has been formally signed and completed.</p><p><strong>Agreement ID:</strong> <code>${safeAgreementId}</code></p>${regionNotice}`,
             templateName: "agreement_completion_driver",
-            metadata: { agreementId, role: "driver" },
+            metadata: { agreementId, role: "driver", region: effectiveRegion },
           });
-          dispatches.push({ role: "driver", email: driverEmail, ...driverRes });
+          dispatches.push({ role: "driver", email: driverEmail, region: effectiveRegion, ...driverRes });
         }
         if (ownerEmail) {
           const ownerRes = await sendEmailViaResend({
             to: ownerEmail,
             subject: `Countersigned Rental Agreement Complete: ${String(vehicleInfo || "Vehicle")}`,
-            html: `<h2>RentMaikar Legal Agreement Execution Notice</h2><p>Dear ${escapeEmailHtml(String(ownerName || "Vehicle Owner"))},</p><p>Your vehicle rental agreement for <strong>${safeVehicle}</strong> has been formally signed and completed.</p><p><strong>Agreement ID:</strong> <code>${safeAgreementId}</code></p>`,
+            html: `<h2>RentMaikar Legal Agreement Execution Notice</h2><p>Dear ${escapeEmailHtml(String(ownerName || "Vehicle Owner"))},</p><p>Your vehicle rental agreement for <strong>${safeVehicle}</strong> has been formally signed and completed.</p><p><strong>Agreement ID:</strong> <code>${safeAgreementId}</code></p>${regionNotice}`,
             templateName: "agreement_completion_owner",
-            metadata: { agreementId, role: "owner" },
+            metadata: { agreementId, role: "owner", region: effectiveRegion },
           });
-          dispatches.push({ role: "owner", email: ownerEmail, ...ownerRes });
+          dispatches.push({ role: "owner", email: ownerEmail, region: effectiveRegion, ...ownerRes });
         }
         const anySucceeded = dispatches.some((d) => d.ok === true);
         return res.status(anySucceeded ? 200 : 502).json({
           ok: anySucceeded,
           success: anySucceeded,
           agreementId,
+          region: effectiveRegion,
           dispatches,
         });
       }
@@ -2471,84 +2710,6 @@ case "reconcile-owner-payout": {
           return res.status(denied ? 403 : 500).json({ ok: false, error: denied ? "Forbidden" : rpcErr.message });
         }
         return res.status(200).json({ ok: true, role: targetRole });
-      }
-
-      case "proxy-create-payment": {
-        if (!gatedCaller) return res.status(401).json({ ok: false, error: "Authentication required" });
-        const proxyId = body.proxyAccountId ?? body.proxy_account_id;
-        if (!proxyId) return res.status(400).json({ ok: false, error: "proxyAccountId required" });
-        const provider = String(body.provider || "");
-        if (!["paystack", "paypal", "opay"].includes(provider)) {
-          return res.status(400).json({ ok: false, error: "Unsupported provider" });
-        }
-        const pool = getDbPool();
-        const proxyRes = await pool.query(
-          `SELECT id, driver_id, proxy_email, status, consent_status, identity_status
-             FROM public.driver_proxy_billing_accounts WHERE id = $1 LIMIT 1`,
-          [proxyId]
-        );
-        const proxy = proxyRes.rows[0];
-        if (!proxy || proxy.driver_id !== gatedCaller.userId) {
-          return res.status(404).json({ ok: false, error: "Proxy account not found" });
-        }
-        if (proxy.status !== "active" && proxy.status !== "awaiting_card") {
-          return res.status(409).json({ ok: false, error: "Proxy account is not active" });
-        }
-        if (proxy.consent_status !== "signed" || proxy.identity_status !== "verified") {
-          return res.status(409).json({ ok: false, error: "Proxy consent and identity verification required" });
-        }
-        const authority = await resolveCheckoutAuthority(pool, {
-          caller: { userId: gatedCaller.userId, isAdmin: false },
-          provider: provider as any,
-          body: { rental_id: body.rentalId ?? body.rental_id, currency: body.currency },
-        });
-        const metadata = { ...(body.metadata || {}), proxy_account_id: proxy.id, paid_by_proxy: true };
-        const result: any = await createWithAuthoritativeAmount(pool, {
-          driverId: authority.driverId, purpose: body.purpose, rentalId: authority.rentalId,
-          invoiceId: body.invoiceId ?? body.invoice_id, clientAmount: body.amount, clientCurrency: body.currency,
-        }, async (auth) => {
-          if (provider === "paystack") {
-            return paymentService.createPaystackTransaction({
-              amount: auth.amount,
-              email: proxy.proxy_email,
-              currency: auth.currency,
-              rental_id: authority.rentalId ?? undefined,
-              vehicle_id: authority.vehicleId ?? undefined,
-              driver_id: authority.driverId,
-              owner_id: authority.ownerId ?? undefined,
-              purpose: body.purpose,
-              callback_url: body.callback_url,
-              metadata,
-            });
-          }
-          if (provider === "paypal") {
-            return paymentService.createPayPalOrder({
-              amount: auth.amount,
-              currency: auth.currency,
-              rental_id: authority.rentalId ?? undefined,
-              vehicle_id: authority.vehicleId ?? undefined,
-              driver_id: authority.driverId,
-              owner_id: authority.ownerId ?? undefined,
-              description: body.description,
-              purpose: body.purpose,
-            });
-          }
-          const { createOpayOrder } = await import("../services/opayService");
-          return createOpayOrder({
-            amount: auth.amount,
-            rentalId: authority.rentalId ?? undefined,
-            vehicleId: authority.vehicleId ?? undefined,
-            ownerId: authority.ownerId ?? undefined,
-            driverId: authority.driverId,
-            description: body.description,
-            callbackUrl: body.callbackUrl,
-            returnUrl: body.returnUrl,
-            purpose: body.purpose,
-            metadata,
-            idempotencyKey: (req.headers["x-idempotency-key"] || req.headers["idempotency-key"]) as string | undefined,
-          });
-        });
-        return res.status(200).json(result);
       }
 
       case "test-email-delivery":

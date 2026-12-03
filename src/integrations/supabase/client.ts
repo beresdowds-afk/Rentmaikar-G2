@@ -57,11 +57,38 @@ const PAYMENT_AUTHORITY_FUNCTIONS = new Set([
   "create-paystack-transaction",
   "verify-paystack-transaction",
   "initiate-paystack-transfer",
+  "create-paystack-recipient",
   "paystack-webhook",
   "create-opay-order",
   "verify-opay-order",
   "opay-webhook",
   "process-owner-payouts",
+  "initiate-owner-withdrawal",
+  "owner-withdrawal-data",
+  "reconcile-owner-payout",
+  "manage-payout-accounts",
+  "withdrawal-authorizations",
+  "wallet-summary",
+  "payment-preflight",
+  "subscribe-to-plan",
+  "activate-subscription",
+  "billing-portal",
+  "billing-reconciliation",
+  "proxy-consent-manager",
+  "proxy-create-payment",
+  "get-psp-config",
+  "get-paypal-config",
+  "check-payment-health",
+  "notify-withdrawal",
+  "process-refund",
+  "admin-financials",
+  "reconcile-payments",
+  "reconcile-settlements",
+  "reconcile-rental-terms",
+  "process-daily-debits",
+  "process-payment-defaults",
+  "process-payment-unlock",
+  "provider-billing-sync",
 ]);
 /**
  * Read-only informational widgets that may render a placeholder when the gateway is
@@ -70,8 +97,6 @@ const PAYMENT_AUTHORITY_FUNCTIONS = new Set([
  */
 const NON_CRITICAL_SIMULATION_FALLBACK_FUNCTIONS = new Set<string>([
   "get-vapid-public-key",
-  "get-psp-config",
-  "get-paypal-config",
 ]);
 const LOCAL_GATEWAY_FUNCTIONS = new Set([
   "accident-emergency-dispatch",
@@ -259,6 +284,14 @@ const LOCAL_GATEWAY_FUNCTIONS = new Set([
   "billing-reconciliation",
   "owner-withdrawal-data",
   "initiate-owner-withdrawal",
+  "reconcile-owner-payout",
+  "manage-payout-accounts",
+  "withdrawal-authorizations",
+  "wallet-summary",
+  "payment-preflight",
+  "process-refund",
+  "admin-financials",
+  "proxy-create-payment",
   "submit-vehicle-for-review",
 ]);
 

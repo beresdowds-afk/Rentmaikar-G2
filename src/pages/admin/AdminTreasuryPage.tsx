@@ -39,14 +39,15 @@ export default function AdminTreasuryPage() {
     queryKey: ["platform-wallet-balance", user?.id, currency],
     enabled: Boolean(user?.id),
     queryFn: async () => {
-      const { data, error } = await supabase.rpc("get_ledger_balance" as never, {
-        _user_id: user?.id,
-        _account_type: "platform",
-        _currency: currency,
-        _include_pending: false,
-      } as never);
+      const { data, error } = await supabase.functions.invoke("admin-financials", {
+        body: {
+          action: "get_platform_balance",
+          currency,
+          include_pending: false,
+        },
+      });
       if (error) throw error;
-      return Number(data ?? 0);
+      return Number((data as any)?.balance ?? 0);
     },
   });
 

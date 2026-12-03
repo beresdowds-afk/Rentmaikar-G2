@@ -20,7 +20,7 @@ import { useSyncedDisruptionPolicy } from '@/hooks/useSyncedDisruptionPolicy';
 
 interface Props {
   role?: 'driver' | 'owner';
-  region?: 'USA' | 'Nigeria';
+  region?: string;
   interactive?: boolean;
   onAcknowledge?: (acknowledged: boolean) => void;
   className?: string;

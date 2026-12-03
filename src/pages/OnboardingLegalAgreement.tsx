@@ -27,6 +27,7 @@ import { buildAgreementValues, renderAgreementTemplate } from '@/lib/agreement-t
 import SignaturePad from '@/components/legal/SignaturePad';
 import UserAgreementsList from '@/components/legal/UserAgreementsList';
 import { ServiceDisruptionOnboardingCard } from '@/components/onboarding/ServiceDisruptionOnboardingCard';
+import { normalizeRegionAgainstAllowList } from '@/lib/regional-document-isolation';
 
 type AgreementRegion = 'USA' | 'Nigeria' | (string & {});
 
@@ -56,8 +57,8 @@ const AGREEMENT_TYPE = 'vehicle_rental';
 const OnboardingLegalAgreement = () => {
   const navigate = useNavigate();
   const { user, isLoading: authLoading } = useAuth();
-  const { country } = useRegion();
-  const region: AgreementRegion = country === 'Nigeria' ? 'Nigeria' : 'USA';
+  const { country, availableRegions } = useRegion();
+  const region: AgreementRegion = normalizeRegionAgainstAllowList(country, availableRegions) ?? '';
 
   const [loading, setLoading] = useState(true);
   const [template, setTemplate] = useState<LegalAgreementTemplate | null>(null);
@@ -79,6 +80,13 @@ const OnboardingLegalAgreement = () => {
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
+      if (!region) {
+        setTemplate(null);
+        setReceipt(null);
+        setLoading(false);
+        setError('Unable to verify your operating region. Please contact support.');
+        return;
+      }
       setLoading(true);
       setError(null);
       setReceipt(null);

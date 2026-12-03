@@ -1,12 +1,21 @@
 import Seo from "@/components/seo/Seo";
 import Header from "@/components/layout/Header";
 import Footer from "@/components/layout/Footer";
-import { Shield } from "lucide-react";
+import { Shield, AlertCircle } from "lucide-react";
 import { useRegion } from "@/contexts/RegionContext";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { usePolicyVersions } from "@/hooks/useFAQ";
+import {
+  getRegionDisplayLabel,
+  normalizeRegionAgainstAllowList,
+} from "@/lib/regional-document-isolation";
 import { EMAIL_CONFIG, COMPANY_INFO } from "@/lib/email-config";
+
 const Privacy = () => {
-  const { country } = useRegion();
+  const { country, availableRegions, supportEmail } = useRegion();
+  const resolvedRegion = normalizeRegionAgainstAllowList(country, availableRegions);
+  const regionLabel = getRegionDisplayLabel(resolvedRegion, availableRegions);
+  const { getActivePolicy } = usePolicyVersions(resolvedRegion ?? undefined);
+  const publishedPolicy = resolvedRegion ? getActivePolicy("privacy", resolvedRegion) : undefined;
 
   const USAPrivacy = () => (
     <div className="prose prose-lg max-w-none space-y-8">
@@ -390,7 +399,7 @@ const Privacy = () => {
         
         <h3 className="text-xl font-medium mt-4">Cross-Border Data Transfer</h3>
         <p className="text-muted-foreground">
-          Some of our service providers are located outside Nigeria (USA). We ensure that such transfers comply with 
+          Some of our infrastructure service providers operate in international jurisdictions outside Nigeria. We ensure that such transfers comply with 
           NDPR requirements through appropriate contractual safeguards and data protection agreements.
         </p>
       </section>
@@ -544,11 +553,79 @@ const Privacy = () => {
     </div>
   );
 
+  const renderDynamicRegionalPrivacy = () => (
+    <div className="prose prose-lg max-w-none space-y-8" data-testid="regional-privacy-document">
+      <p className="text-muted-foreground text-lg">
+        Effective Region: {regionLabel}
+      </p>
+      {publishedPolicy ? (
+        <section className="space-y-4">
+          <h2 className="text-2xl font-semibold">{publishedPolicy.title}</h2>
+          <div className="whitespace-pre-wrap text-muted-foreground leading-relaxed">
+            {publishedPolicy.content}
+          </div>
+        </section>
+      ) : (
+        <>
+          <section className="space-y-4">
+            <h2 className="text-2xl font-semibold">1. Introduction ({regionLabel})</h2>
+            <p className="text-muted-foreground">
+              Rentmaikar is committed to protecting your privacy when you use our platform in {regionLabel}. This Privacy Policy explains how we collect, process, store, and safeguard personal, vehicle, telemetry, and financial data in accordance with applicable data protection laws in {regionLabel}.
+            </p>
+          </section>
+          <section className="space-y-4">
+            <h2 className="text-2xl font-semibold">2. Regional Data Protection &amp; Contact</h2>
+            <p className="text-muted-foreground">
+              Personal records and verification documents for {regionLabel} are isolated to your operating region. To exercise your data rights in {regionLabel}, contact {EMAIL_CONFIG.privacy} or {supportEmail || EMAIL_CONFIG.support}.
+            </p>
+          </section>
+        </>
+      )}
+    </div>
+  );
+
+  const renderRegionalDocument = () => {
+    if (!resolvedRegion) {
+      return (
+        <div
+          data-testid="regional-document-unavailable"
+          className="rounded-lg border border-border bg-muted/40 p-6 flex items-start gap-3"
+        >
+          <AlertCircle className="h-5 w-5 text-muted-foreground mt-0.5 shrink-0" />
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold">Regional Privacy Policy Unavailable</h2>
+            <p className="text-sm text-muted-foreground">
+              Your operating region could not be verified. Please verify your regional session or contact privacy support at {EMAIL_CONFIG.privacy}.
+            </p>
+          </div>
+        </div>
+      );
+    }
+
+    if (publishedPolicy) {
+      return renderDynamicRegionalPrivacy();
+    }
+
+    if (resolvedRegion === "USA") {
+      return <USAPrivacy />;
+    }
+
+    if (resolvedRegion === "Nigeria") {
+      return <NigeriaPrivacy />;
+    }
+
+    return renderDynamicRegionalPrivacy();
+  };
+
   return (
     <div className="min-h-screen bg-background">
       <Seo
-        title="Privacy Policy — Rentmaikar"
-        description="How Rentmaikar collects, uses and protects personal data, identity documents and payment information for drivers and vehicle owners."
+        title={regionLabel ? `Privacy Policy (${regionLabel}) — Rentmaikar` : "Privacy Policy — Rentmaikar"}
+        description={
+          regionLabel
+            ? `How Rentmaikar collects, uses and protects personal data, identity documents and payment information for drivers and vehicle owners in ${regionLabel}.`
+            : "How Rentmaikar collects, uses and protects personal data, identity documents and payment information for drivers and vehicle owners."
+        }
         path="/privacy"
       />
       <Header />
@@ -557,23 +634,17 @@ const Privacy = () => {
         <div className="container mx-auto px-4 max-w-4xl">
           <div className="flex items-center gap-3 mb-8">
             <Shield className="w-8 h-8 text-primary" />
-            <h1 className="text-3xl md:text-4xl font-display font-bold">Privacy Policy</h1>
+            <div>
+              <h1 className="text-3xl md:text-4xl font-display font-bold">Privacy Policy</h1>
+              {regionLabel && (
+                <p className="text-sm text-muted-foreground mt-1" data-testid="active-legal-region">
+                  Region: {regionLabel}
+                </p>
+              )}
+            </div>
           </div>
 
-          <Tabs defaultValue={country === 'Nigeria' ? 'nigeria' : 'usa'} className="w-full">
-            <TabsList className="grid w-full grid-cols-2 mb-8">
-              <TabsTrigger value="usa">🇺🇸 United States</TabsTrigger>
-              <TabsTrigger value="nigeria">🇳🇬 Nigeria</TabsTrigger>
-            </TabsList>
-            
-            <TabsContent value="usa">
-              <USAPrivacy />
-            </TabsContent>
-            
-            <TabsContent value="nigeria">
-              <NigeriaPrivacy />
-            </TabsContent>
-          </Tabs>
+          {renderRegionalDocument()}
         </div>
       </main>
       

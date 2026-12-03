@@ -16,6 +16,7 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 import { createHmac } from "node:crypto";
 import { resolvePaymentContext } from "../_shared/resolve-payment-context.ts";
 import { syncPaymentStatus } from "../_shared/payment-status-sync.ts";
+import { requireCronSecretAsync } from "../_shared/cron-auth.ts";
 
 
 const LOOKBACK_HOURS = 24 * 7;
@@ -40,12 +41,9 @@ interface PspResult {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
-  const cronSecret = Deno.env.get("CRON_SECRET");
-  const provided = req.headers.get("x-cron-secret") ?? new URL(req.url).searchParams.get("secret");
+  const cronDenied = await requireCronSecretAsync(req);
+  if (cronDenied) return cronDenied;
   const triggeredBy = req.headers.get("x-trigger-source") ?? "cron";
-  if (cronSecret && provided !== cronSecret) {
-    return json({ error: "Unauthorized" }, 401);
-  }
 
   const supabase = createClient(
     Deno.env.get("SUPABASE_URL")!,

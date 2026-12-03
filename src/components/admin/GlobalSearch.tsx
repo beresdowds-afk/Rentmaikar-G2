@@ -30,6 +30,11 @@ import {
   GraduationCap,
 } from 'lucide-react';
 import { type PortalType } from './PortalNavigation';
+import { useRegion } from '@/contexts/RegionContext';
+import {
+  buildRegionalCacheKey,
+  normalizeRegionAgainstAllowList,
+} from '@/lib/regional-document-isolation';
 
 interface GlobalSearchProps {
   onNavigate: (portal: PortalType, tab: string) => void;
@@ -58,9 +63,17 @@ const portalShortcuts = [
 ];
 
 export function GlobalSearch({ onNavigate }: GlobalSearchProps) {
+  const { country, availableRegions } = useRegion();
+  const resolvedRegion = normalizeRegionAgainstAllowList(country, availableRegions) ?? '';
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [showShortcuts, setShowShortcuts] = useState(false);
+
+  // Clear active search term whenever the active operating region changes so
+  // stale suggestions from another region are never displayed.
+  useEffect(() => {
+    setSearch('');
+  }, [resolvedRegion]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -97,18 +110,19 @@ export function GlobalSearch({ onNavigate }: GlobalSearchProps) {
     return () => document.removeEventListener('keydown', down);
   }, [open, showShortcuts, onNavigate]);
 
-  // Search queries
+  // Region-isolated search queries (fail closed if operating region is unresolved)
   const { data: searchResults = [], isLoading } = useQuery({
-    queryKey: ['global-search', search],
+    queryKey: buildRegionalCacheKey('global-search', resolvedRegion, search),
     queryFn: async () => {
-      if (search.length < 2) return [];
+      if (search.length < 2 || !resolvedRegion) return [];
 
       const results: SearchResult[] = [];
 
-      // Search profiles
+      // Search profiles strictly within the active operating region
       const { data: profiles } = await supabase
         .from('profiles')
-        .select('id, user_id, full_name, email')
+        .select('id, user_id, full_name, email, preferred_country')
+        .eq('preferred_country', resolvedRegion)
         .or(`full_name.ilike.%${search}%,email.ilike.%${search}%`)
         .limit(5);
 
@@ -124,29 +138,45 @@ export function GlobalSearch({ onNavigate }: GlobalSearchProps) {
         });
       });
 
-      // Search vehicles
-      const { data: vehicles } = await supabase
+      // Search vehicles strictly within the active operating region (via owner preferred_country)
+      const { data: candidateVehicles } = await supabase
         .from('vehicles')
-        .select('id, make, model, year, license_plate, status')
+        .select('id, make, model, year, license_plate, status, owner_id')
         .or(`make.ilike.%${search}%,model.ilike.%${search}%,license_plate.ilike.%${search}%`)
-        .limit(5);
+        .limit(20);
 
-      vehicles?.forEach(vehicle => {
-        results.push({
-          id: vehicle.id,
-          type: 'vehicle',
-          title: `${vehicle.year} ${vehicle.make} ${vehicle.model}`,
-          subtitle: `${vehicle.license_plate} • ${vehicle.status}`,
-          portal: 'erp',
-          tab: 'assets',
-          icon: <Car className="h-4 w-4" />,
-        });
-      });
+      if (candidateVehicles && candidateVehicles.length > 0) {
+        const ownerIds = Array.from(new Set(candidateVehicles.map((v) => v.owner_id).filter(Boolean)));
+        const { data: regionalOwners } = ownerIds.length > 0
+          ? await supabase
+              .from('profiles')
+              .select('user_id')
+              .in('user_id', ownerIds)
+              .eq('preferred_country', resolvedRegion)
+          : { data: [] as Array<{ user_id: string }> };
+        const allowedOwnerIds = new Set((regionalOwners || []).map((o) => o.user_id));
 
-      // Search support tasks
+        candidateVehicles
+          .filter((v) => allowedOwnerIds.has(v.owner_id))
+          .slice(0, 5)
+          .forEach((vehicle) => {
+            results.push({
+              id: vehicle.id,
+              type: 'vehicle',
+              title: `${vehicle.year} ${vehicle.make} ${vehicle.model}`,
+              subtitle: `${vehicle.license_plate} • ${vehicle.status}`,
+              portal: 'erp',
+              tab: 'assets',
+              icon: <Car className="h-4 w-4" />,
+            });
+          });
+      }
+
+      // Search support tasks strictly within the active operating region
       const { data: tasks } = await supabase
         .from('support_tasks')
-        .select('id, title, task_type, legal_status')
+        .select('id, title, task_type, legal_status, region')
+        .eq('region', resolvedRegion)
         .ilike('title', `%${search}%`)
         .limit(5);
 
@@ -162,10 +192,11 @@ export function GlobalSearch({ onNavigate }: GlobalSearchProps) {
         });
       });
 
-      // Search applications (using first_name and last_name)
+      // Search applications strictly within the active operating region
       const { data: applications } = await supabase
         .from('applications')
-        .select('id, first_name, last_name, email, application_type, status')
+        .select('id, first_name, last_name, email, application_type, status, country')
+        .eq('country', resolvedRegion)
         .or(`first_name.ilike.%${search}%,last_name.ilike.%${search}%,email.ilike.%${search}%`)
         .limit(5);
 
@@ -182,10 +213,11 @@ export function GlobalSearch({ onNavigate }: GlobalSearchProps) {
         });
       });
 
-      // Search incidents
+      // Search incidents joined to regional vehicles
       const { data: incidents } = await supabase
         .from('vehicle_incidents')
-        .select('id, incident_type, description, status')
+        .select('id, incident_type, description, status, vehicle:vehicles!inner(country)')
+        .eq('vehicle.country', resolvedRegion)
         .or(`incident_type.ilike.%${search}%,description.ilike.%${search}%`)
         .limit(3);
 
@@ -201,19 +233,24 @@ export function GlobalSearch({ onNavigate }: GlobalSearchProps) {
         });
       });
 
-      // Search training modules
+      // Search training modules strictly for the active region (plus explicitly global 'all')
       const { data: trainingMods } = await supabase
         .from('training_modules')
         .select('id, title, description, region, duration_minutes')
+        .or(`region.eq.${resolvedRegion},region.eq.all`)
         .or(`title.ilike.%${search}%,description.ilike.%${search}%`)
         .limit(4);
 
       trainingMods?.forEach(tm => {
+        const tmRegion = String(tm.region ?? '').trim().toLowerCase();
+        if (!tmRegion || (tmRegion !== resolvedRegion.toLowerCase() && tmRegion !== 'all' && tmRegion !== 'global')) {
+          return;
+        }
         results.push({
           id: tm.id,
           type: 'training',
           title: tm.title,
-          subtitle: `${tm.region === 'all' ? 'All Regions' : tm.region} • ${tm.duration_minutes || 0} mins`,
+          subtitle: `${tm.region === 'all' ? 'Global' : tm.region} • ${tm.duration_minutes || 0} mins`,
           portal: 'content-editor',
           tab: 'training',
           icon: <GraduationCap className="h-4 w-4" />,
@@ -222,7 +259,7 @@ export function GlobalSearch({ onNavigate }: GlobalSearchProps) {
 
       return results;
     },
-    enabled: search.length >= 2,
+    enabled: search.length >= 2 && Boolean(resolvedRegion),
     staleTime: 10000,
   });
 

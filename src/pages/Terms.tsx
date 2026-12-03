@@ -2,13 +2,21 @@ import Seo from "@/components/seo/Seo";
 import Header from "@/components/layout/Header";
 import Footer from "@/components/layout/Footer";
 import { Link } from "react-router-dom";
-import { FileText } from "lucide-react";
+import { FileText, AlertCircle } from "lucide-react";
 import { useRegion } from "@/contexts/RegionContext";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { usePolicyVersions } from "@/hooks/useFAQ";
+import {
+  getRegionDisplayLabel,
+  normalizeRegionAgainstAllowList,
+} from "@/lib/regional-document-isolation";
 import { EMAIL_CONFIG, COMPANY_INFO } from "@/lib/email-config";
 
 const Terms = () => {
-  const { country } = useRegion();
+  const { country, availableRegions, currency, supportEmail } = useRegion();
+  const resolvedRegion = normalizeRegionAgainstAllowList(country, availableRegions);
+  const regionLabel = getRegionDisplayLabel(resolvedRegion, availableRegions);
+  const { getActivePolicy } = usePolicyVersions(resolvedRegion ?? undefined);
+  const publishedPolicy = resolvedRegion ? getActivePolicy("terms", resolvedRegion) : undefined;
   const LEGAL_VERSION = "2026-10-01-v2";
 
   const USATerms = () => (
@@ -501,11 +509,102 @@ const Terms = () => {
     </div>
   );
 
+  const renderDynamicRegionalTerms = () => (
+    <div className="prose prose-lg max-w-none space-y-8" data-testid="regional-terms-document">
+      <div>
+        <p className="text-muted-foreground text-lg">
+          Effective Region: {regionLabel}
+        </p>
+        <p className="text-muted-foreground text-sm font-mono mt-1">
+          Legal version: {publishedPolicy?.version ?? LEGAL_VERSION}
+        </p>
+        <div className="flex flex-wrap gap-3 mt-3 text-xs not-prose">
+          <Link to="/privacy" className="text-primary hover:underline font-medium">Privacy Policy</Link>
+          <span className="text-muted-foreground">•</span>
+          <Link to="/legal/driver-agreement" className="text-primary hover:underline font-medium">Driver Agreement</Link>
+          <span className="text-muted-foreground">•</span>
+          <Link to="/legal/proxy-consent" className="text-primary hover:underline font-medium">Proxy Consent</Link>
+          <span className="text-muted-foreground">•</span>
+          <Link to="/legal/data-rights" className="text-primary hover:underline font-medium">Data Rights</Link>
+          <span className="text-muted-foreground">•</span>
+          <Link to="/legal/cookies" className="text-primary hover:underline font-medium">Cookie Policy</Link>
+        </div>
+      </div>
+
+      {publishedPolicy ? (
+        <section className="space-y-4">
+          <h2 className="text-2xl font-semibold">{publishedPolicy.title}</h2>
+          <div className="whitespace-pre-wrap text-muted-foreground leading-relaxed">
+            {publishedPolicy.content}
+          </div>
+        </section>
+      ) : (
+        <>
+          <section className="space-y-4">
+            <h2 className="text-2xl font-semibold">1. Acceptance of Terms ({regionLabel})</h2>
+            <p className="text-muted-foreground">
+              By accessing or using the Rentmaikar platform in {regionLabel}, you agree to be bound by these Terms of Use applicable exclusively to operations within {regionLabel}.
+            </p>
+          </section>
+          <section className="space-y-4">
+            <h2 className="text-2xl font-semibold">2. Regional Operations &amp; Currency</h2>
+            <p className="text-muted-foreground">
+              Vehicle listings, rental agreements, payments, and settlements in {regionLabel} are denominated in {currency} and governed by applicable laws of {regionLabel}.
+            </p>
+          </section>
+          <section className="space-y-4">
+            <h2 className="text-2xl font-semibold">3. Contact Information</h2>
+            <p className="text-muted-foreground">
+              For legal inquiries in {regionLabel}, contact {supportEmail || EMAIL_CONFIG.legal}.
+            </p>
+          </section>
+        </>
+      )}
+    </div>
+  );
+
+  const renderRegionalDocument = () => {
+    if (!resolvedRegion) {
+      return (
+        <div
+          data-testid="regional-document-unavailable"
+          className="rounded-lg border border-border bg-muted/40 p-6 flex items-start gap-3"
+        >
+          <AlertCircle className="h-5 w-5 text-muted-foreground mt-0.5 shrink-0" />
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold">Regional Terms of Use Unavailable</h2>
+            <p className="text-sm text-muted-foreground">
+              Your operating region could not be verified. Please verify your regional session or contact support at {EMAIL_CONFIG.legal}.
+            </p>
+          </div>
+        </div>
+      );
+    }
+
+    if (publishedPolicy) {
+      return renderDynamicRegionalTerms();
+    }
+
+    if (resolvedRegion === "USA") {
+      return <USATerms />;
+    }
+
+    if (resolvedRegion === "Nigeria") {
+      return <NigeriaTerms />;
+    }
+
+    return renderDynamicRegionalTerms();
+  };
+
   return (
     <div className="min-h-screen bg-background">
       <Seo
-        title="Terms of Use — Rentmaikar"
-        description="Read the Rentmaikar Terms of Use covering rentals, payments, vehicle listings and platform rules for drivers and owners in the USA and Nigeria."
+        title={regionLabel ? `Terms of Use (${regionLabel}) — Rentmaikar` : "Terms of Use — Rentmaikar"}
+        description={
+          regionLabel
+            ? `Read the Rentmaikar Terms of Use covering rentals, payments, vehicle listings and platform rules for drivers and owners in ${regionLabel}.`
+            : "Read the Rentmaikar Terms of Use covering rentals, payments, vehicle listings and platform rules."
+        }
         path="/terms"
       />
       <Header />
@@ -514,23 +613,19 @@ const Terms = () => {
         <div className="container mx-auto px-4 max-w-4xl">
           <div className="flex items-center gap-3 mb-8">
             <FileText className="w-8 h-8 text-primary" />
-            <h1 className="text-3xl md:text-4xl font-display font-bold">Terms of Use</h1>
+            <div>
+              <h1 className="text-3xl md:text-4xl font-display font-bold">
+                Terms of Use
+              </h1>
+              {regionLabel && (
+                <p className="text-sm text-muted-foreground mt-1" data-testid="active-legal-region">
+                  Region: {regionLabel}
+                </p>
+              )}
+            </div>
           </div>
 
-          <Tabs defaultValue={country === 'Nigeria' ? 'nigeria' : 'usa'} className="w-full">
-            <TabsList className="grid w-full grid-cols-2 mb-8">
-              <TabsTrigger value="usa">🇺🇸 United States</TabsTrigger>
-              <TabsTrigger value="nigeria">🇳🇬 Nigeria</TabsTrigger>
-            </TabsList>
-            
-            <TabsContent value="usa">
-              <USATerms />
-            </TabsContent>
-            
-            <TabsContent value="nigeria">
-              <NigeriaTerms />
-            </TabsContent>
-          </Tabs>
+          {renderRegionalDocument()}
         </div>
       </main>
       

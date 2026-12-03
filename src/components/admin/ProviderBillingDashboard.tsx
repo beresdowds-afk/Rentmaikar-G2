@@ -65,7 +65,9 @@ export default function ProviderBillingDashboard() {
   const summaryQuery = useQuery({
     queryKey: ["provider-billing-summary"],
     queryFn: async (): Promise<Summary> => {
-      const { data, error } = await supabase.rpc("admin_provider_billing_summary" as never, {} as never);
+      const { data, error } = await supabase.functions.invoke("admin-financials", {
+        body: { action: "provider_billing_summary" },
+      });
       if (error) throw error;
       return data as unknown as Summary;
     },
@@ -136,10 +138,9 @@ export default function ProviderBillingDashboard() {
 
   const reconcile = useMutation({
     mutationFn: async (id: string) => {
-      const { error } = await supabase
-        .from("provider_billing_events" as never)
-        .update({ status: "reconciled", reconciled_at: new Date().toISOString() } as never)
-        .eq("id", id);
+      const { error } = await supabase.functions.invoke("admin-financials", {
+        body: { action: "reconcile_provider_billing_event", event_id: id },
+      });
       if (error) throw error;
     },
     onSuccess: () => {

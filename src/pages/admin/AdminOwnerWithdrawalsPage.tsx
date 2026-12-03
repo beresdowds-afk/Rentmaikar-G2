@@ -56,12 +56,15 @@ const AdminOwnerWithdrawalsPage = () => {
 
   const load = useCallback(async () => {
     setLoading(true);
-    const { data, error } = await supabase.rpc("admin_list_owner_withdrawals", {
-      _status: status === "all" ? null : status,
-      _limit: 300,
+    const { data, error } = await supabase.functions.invoke("admin-financials", {
+      body: {
+        action: "list_owner_withdrawals",
+        status: status === "all" ? null : status,
+        limit: 300,
+      },
     });
     if (error) toast.error(error.message);
-    setRows((data ?? []) as unknown as Row[]);
+    setRows((((data as any)?.rows ?? []) as unknown) as Row[]);
     setLoading(false);
   }, [status]);
 

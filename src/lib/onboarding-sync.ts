@@ -1,6 +1,6 @@
 export interface SyncedDisruptionPolicy {
   version: string;
-  region: 'USA' | 'Nigeria' | 'All';
+  region: string;
   syncedAt: string;
   syncedBy?: string;
   policySummary: string;
@@ -54,19 +54,45 @@ The DRIVER acknowledges and explicitly consents that the vehicle is equipped wit
   },
 };
 
-export function getSyncedDisruptionPolicy(region: 'USA' | 'Nigeria' | (string & {}) = 'USA'): SyncedDisruptionPolicy {
+function buildDefaultDisruptionBase(region: string) {
+  const normalized = region.trim();
+  if (normalized.toLowerCase() === 'usa') return DEFAULT_SERVICE_DISRUPTION_CLAUSES.USA;
+  if (normalized.toLowerCase() === 'nigeria') return DEFAULT_SERVICE_DISRUPTION_CLAUSES.Nigeria;
+  const label = normalized || 'Local Region';
+  return {
+    version: '2.4',
+    region: label,
+    policySummary: `Telematics, Service Disruption (Remote Starter Restriction) & 24-Hour Call-In Protocol for ${label}.`,
+    clauses: {
+      telematicsConsent: 'The vehicle is equipped with continuous GPS telematics and remote starter control in accordance with regional operating rules.',
+      serviceDisruptionRules: 'Service disruption (remote starter restriction) may be initiated upon payment default exceeding grace periods, unapproved regional boundary crossing, or non-compliance with inspection directives.',
+      stationarySafetyMandate: 'STATIONARY ONLY: Remote starter restriction is strictly engaged only when telematics verify the vehicle is stationary and engine-off. Never while moving.',
+      vehicleCallInProtocol: 'Call-In Directives require the driver to contact regional operations or present the vehicle within 24 hours. Failure to comply authorizes service disruption.',
+      refereeFraudClause: 'Adverse or fraudulent verification findings authorize immediate vehicle recall and ignition restriction.',
+    },
+    rawClauseText: `3. TELEMATICS, SERVICE DISRUPTION & VEHICLE CALL-IN (${label.toUpperCase()})
+The DRIVER acknowledges and explicitly consents that the vehicle is equipped with active GPS tracking and remote telematics control governed by ${label} operating rules.
+- Service Disruption: May be initiated upon payment default beyond grace windows, unapproved boundary crossing, or safety hazards.
+- Stationary Safety Protocol: Engaged strictly when telematics verify the vehicle is stationary and engine-off.
+- Vehicle Call-In & Inspection: Drivers must comply with formal Call-In Notices within 24 hours.`,
+  };
+}
+
+export function getSyncedDisruptionPolicy(region: string = ''): SyncedDisruptionPolicy {
+  const key = region.trim().toLowerCase();
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
+    if (raw && key) {
       const parsed = JSON.parse(raw) as Record<string, SyncedDisruptionPolicy>;
+      // Strictly look up only the caller's region — never fall back to a shared 'default' entry
       if (parsed[region]) return parsed[region];
-      if (parsed['default']) return parsed['default'];
+      if (parsed[key]) return parsed[key];
     }
   } catch {
-    // fall back to default
+    // fall back to region-specific defaults
   }
 
-  const base = region === 'Nigeria' ? DEFAULT_SERVICE_DISRUPTION_CLAUSES.Nigeria : DEFAULT_SERVICE_DISRUPTION_CLAUSES.USA;
+  const base = buildDefaultDisruptionBase(region);
   return {
     version: base.version,
     region: base.region,
@@ -79,7 +105,7 @@ export function getSyncedDisruptionPolicy(region: 'USA' | 'Nigeria' | (string & 
 }
 
 export function saveSyncedDisruptionPolicy(
-  region: 'USA' | 'Nigeria',
+  region: string,
   policy: Partial<SyncedDisruptionPolicy> & { version: string; rawClauseText: string }
 ): SyncedDisruptionPolicy {
   let store: Record<string, SyncedDisruptionPolicy> = {};
@@ -90,7 +116,7 @@ export function saveSyncedDisruptionPolicy(
     store = {};
   }
 
-  const base = region === 'Nigeria' ? DEFAULT_SERVICE_DISRUPTION_CLAUSES.Nigeria : DEFAULT_SERVICE_DISRUPTION_CLAUSES.USA;
+  const base = buildDefaultDisruptionBase(region);
   const fullPolicy: SyncedDisruptionPolicy = {
     version: policy.version || base.version,
     region,
@@ -102,14 +128,15 @@ export function saveSyncedDisruptionPolicy(
   };
 
   store[region] = fullPolicy;
-  store['default'] = fullPolicy;
+  store[region.trim().toLowerCase()] = fullPolicy;
+  delete store['default'];
   localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
 
   window.dispatchEvent(new CustomEvent(SYNC_EVENT_NAME, { detail: fullPolicy }));
   return fullPolicy;
 }
 
-export function extractDisruptionClauseFromTemplate(content: string, region: 'USA' | 'Nigeria'): {
+export function extractDisruptionClauseFromTemplate(content: string, region: string): {
   found: boolean;
   clauseText: string;
 } {
@@ -125,6 +152,6 @@ export function extractDisruptionClauseFromTemplate(content: string, region: 'US
 
   return {
     found: false,
-    clauseText: region === 'Nigeria' ? DEFAULT_SERVICE_DISRUPTION_CLAUSES.Nigeria.rawClauseText : DEFAULT_SERVICE_DISRUPTION_CLAUSES.USA.rawClauseText,
+    clauseText: buildDefaultDisruptionBase(region).rawClauseText,
   };
 }

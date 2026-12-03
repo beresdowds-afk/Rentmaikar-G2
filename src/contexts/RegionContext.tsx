@@ -33,6 +33,7 @@ import {
   getManualPick,
   persistManualPick,
 } from "@/lib/region-cookie";
+import { notifyRegionalCacheInvalidation } from "@/lib/regional-document-isolation";
 
 
 /**
@@ -100,6 +101,21 @@ interface RegionContextType {
   config: RegionConfig;
   /** Built-in regions + every Region Builder region that is ready/published. */
   availableRegions: RegionOption[];
+  /**
+   * Regions this caller is permitted to view/select.
+   * For locked signed-in users (drivers, owners, fleet operators, customers,
+   * regional support staff), this contains ONLY their single authorized region
+   * so foreign regions are never surfaced in UI selectors.
+   */
+  authorizedRegions: RegionOption[];
+  /** True when an authenticated session is active. */
+  isAuthenticated: boolean;
+  /** True when the authenticated user is locked to their authoritative region. */
+  isRegionLocked: boolean;
+  /** True only for public visitors and multi-region admins / admin assistants. */
+  canSwitchRegion: boolean;
+  /** Authenticated user's assigned platform roles. */
+  userRoles: string[];
   regionsLoading: boolean;
   /** Freshness of the region list so the UI can flag cached/offline data. */
   regionSync: RegionSyncState;
@@ -183,30 +199,55 @@ export const RegionProvider = ({ children }: { children: ReactNode }) => {
   const manualSelectRef = useRef(getManualPick());
   const autoDetectedRef = useRef(getManualPick());
   const syncedUserRef = useRef<string | null>(null);
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [userRoles, setUserRoles] = useState<string[]>([]);
+  const [isRegionLocked, setIsRegionLocked] = useState(false);
+  const isRegionLockedRef = useRef(false);
+  const isAuthenticatedRef = useRef(false);
+  const canSwitchRegion = !isRegionLocked;
 
   const setCountry = (next: Country) => {
-  if (regionsLoading) return;
+    if (regionsLoading) return;
+    // Signed-in non-admin users (drivers, owners, fleet operators, support staff)
+    // are strictly locked to their authoritative region.
+    if (isRegionLockedRef.current) return;
 
-  const resolved = resolveRegion(next, availableRegions);
+    const resolved = resolveRegion(next, availableRegions);
+    if (!resolved) return;
 
-  if (!resolved) return;
+    manualSelectRef.current = true;
+    autoDetectedRef.current = true;
+    persistManualPick(true);
 
-  manualSelectRef.current = true;
-  autoDetectedRef.current = true;
-  persistManualPick(true);
+    setRegionModeState("manual");
+    persistMode("manual");
 
-  setRegionModeState("manual");
-  persistMode("manual");
+    setCountryState(resolved.value);
+    persistCountry(resolved.value);
+    notifyRegionalCacheInvalidation(resolved.value);
 
-  setCountryState(resolved.value);
-  persistCountry(resolved.value);
-
-  if (typeof supabase.rpc === "function") {
-    void supabase.rpc("set_my_region", {
-      _country: resolved.value,
-    });
-  }
-};
+    if (typeof supabase.rpc === "function") {
+      void Promise.resolve(
+        supabase.rpc("set_my_region", {
+          _country: resolved.value,
+        }),
+      ).then((rpcRes: any) => {
+        const payload = rpcRes?.data;
+        if (payload && payload.ok === false && payload.error === "region_locked" && payload.locked_to) {
+          const lockedMatch = resolveRegion(String(payload.locked_to), availableRegions);
+          if (lockedMatch) {
+            isRegionLockedRef.current = true;
+            setIsRegionLocked(true);
+            setCountryState(lockedMatch.value);
+            persistCountry(lockedMatch.value);
+            notifyRegionalCacheInvalidation(lockedMatch.value);
+          }
+        }
+      }).catch(() => {
+        // Public visitor or offline session; client state remains for public browsing.
+      });
+    }
+  };
 
 
 
@@ -332,53 +373,83 @@ useEffect(() => {
         roleList.includes("admin") ||
         roleList.includes("admin_assistant");
 
+      const isSupportStaff =
+        !isAdminLike &&
+        roleList.some((r: string) =>
+          ["legal_support", "iot_support", "vehicle_support", "insurance_support", "support"].includes(r)
+        );
+
+      let supportAssignedRegion: string | null = null;
+      if (isSupportStaff) {
+        try {
+          const { data: supportRow } = await supabase
+            .from("support_staff")
+            .select("assigned_region")
+            .eq("user_id", userId)
+            .eq("is_active", true)
+            .maybeSingle();
+          if (supportRow?.assigned_region) {
+            supportAssignedRegion = String(supportRow.assigned_region);
+          }
+        } catch {
+          // Fall back to profiles.preferred_country if support_staff lookup is unavailable
+        }
+      }
+
+      if (cancelled) return;
+
+      isAuthenticatedRef.current = true;
+      setIsAuthenticated(true);
+      setUserRoles(roleList);
+      isRegionLockedRef.current = !isAdminLike;
+      setIsRegionLocked(!isAdminLike);
+
       const profileCountry =
         (profile?.preferred_country ?? null) as Country | null;
 
       const profileMode =
         (profile?.region_mode ?? null) as RegionMode | null;
 
+      // Support staff are authoritatively scoped to support_staff.assigned_region first.
+      const authoritativeSourceCountry = supportAssignedRegion ?? profileCountry;
+
       // Validate the stored country against the published region list.
-      const resolved = profileCountry
-        ? resolveRegion(profileCountry, availableRegions)
+      const resolved = authoritativeSourceCountry
+        ? resolveRegion(authoritativeSourceCountry, availableRegions)
         : null;
 
       // ------------------------------------------------------------------
-      // Owners / Drivers / Customers
+      // Owners / Drivers / Customers / Regional Support Staff (LOCKED)
       // ------------------------------------------------------------------
       if (!isAdminLike) {
         const lockedCountry =
-  resolved?.value ??
-  getStoredCountry() ??
-  UNRESOLVED_REGION;
+          resolved?.value ??
+          (!authoritativeSourceCountry ? getStoredCountry() : null) ??
+          UNRESOLVED_REGION;
 
-        // Non-admins are locked to their registration region.
+        // Non-admins are strictly locked to their authoritative region.
         manualSelectRef.current = false;
         persistManualPick(false);
 
         setRegionModeState("manual");
         persistMode("manual");
 
-
         setCountryState(lockedCountry);
         persistCountry(lockedCountry);
+        notifyRegionalCacheInvalidation(lockedCountry);
 
-        // First sign-in or unpublished region -> repair profile.
+        // First-time sign-in with no profile region yet -> persist via authoritative RPC only.
         if (
-  lockedCountry !== UNRESOLVED_REGION &&
-  (
-    !profileCountry ||
-    profileCountry !== lockedCountry
-  )
-) {
-  void supabase
-    .from("profiles")
-    .update({
-      preferred_country: lockedCountry,
-      region_mode: "manual",
-    })
-    .eq("user_id", userId);
-}
+          lockedCountry !== UNRESOLVED_REGION &&
+          !profileCountry &&
+          typeof supabase.rpc === "function"
+        ) {
+          void Promise.resolve(
+            supabase.rpc("set_my_region", {
+              _country: lockedCountry,
+            }),
+          ).catch(() => {});
+        }
 
         return;
       }
@@ -455,10 +526,16 @@ useEffect(() => {
     if (session?.user) {
       void syncProfile(session.user.id);
     } else {
-      // Signed out: allow the next user to sync fresh.
+      // Signed out: reset auth/lock state and purge cached regional documents.
       syncedUserRef.current = null;
       manualSelectRef.current = false;
       persistManualPick(false);
+      isAuthenticatedRef.current = false;
+      setIsAuthenticated(false);
+      setUserRoles([]);
+      isRegionLockedRef.current = false;
+      setIsRegionLocked(false);
+      notifyRegionalCacheInvalidation("");
     }
 
   });
@@ -469,24 +546,20 @@ useEffect(() => {
   };
 }, [availableRegions, regionsLoading]);
 
-
-
-// Persist manual selections back to the user's profile.
+// Persist manual selections ONLY for authorized multi-region admins through
+// the authoritative set_my_region RPC (never via direct non-admin profile updates).
 useEffect(() => {
   if (regionMode !== "manual") return;
+  if (!isAuthenticated || isRegionLocked) return;
+  if (!country) return;
+  if (typeof supabase.rpc !== "function") return;
 
-  void supabase.auth.getUser().then(({ data }) => {
-    if (!data.user) return;
-
-    void supabase
-      .from("profiles")
-      .update({
-        preferred_country: country,
-        region_mode: "manual",
-      })
-      .eq("user_id", data.user.id);
-  });
-}, [country, regionMode]);
+  void Promise.resolve(
+    supabase.rpc("set_my_region", {
+      _country: country,
+    }),
+  ).catch(() => {});
+}, [country, regionMode, isAuthenticated, isRegionLocked]);
 
 // Ensure the currently selected region is still valid.
 // This protects against regions being unpublished or removed.
@@ -820,6 +893,12 @@ const getCurrencyIcon = (className = "h-4 w-4") => {
   }
 };
 
+const authorizedRegions = React.useMemo<RegionOption[]>(() => {
+  if (!isRegionLocked) return availableRegions;
+  const active = resolveRegion(country, availableRegions);
+  return active ? [active] : [];
+}, [isRegionLocked, availableRegions, country]);
+
 return (
   <RegionContext.Provider
     value={{
@@ -845,6 +924,11 @@ return (
       config,
 
       availableRegions,
+      authorizedRegions,
+      isAuthenticated,
+      isRegionLocked,
+      canSwitchRegion,
+      userRoles,
       regionsLoading,
       regionSync,
       refreshRegions,

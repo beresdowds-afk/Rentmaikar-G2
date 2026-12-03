@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { usePolicyVersions, PolicyVersion } from '@/hooks/useFAQ';
+import { useRegion } from '@/contexts/RegionContext';
 import { supabase } from '@/integrations/supabase/client';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -61,7 +62,11 @@ interface PolicyAcceptanceWithUser {
 }
 
 export function PolicyManagement() {
-  const { policies, loading, createPolicy, updatePolicy, activatePolicy } = usePolicyVersions();
+  const { availableRegions, country } = useRegion();
+  const { policies, loading, createPolicy, updatePolicy, activatePolicy } = usePolicyVersions(
+    undefined,
+    { includeAllRegionsForAdmin: true },
+  );
   
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingPolicy, setEditingPolicy] = useState<PolicyVersion | null>(null);
@@ -373,8 +378,11 @@ export function PolicyManagement() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="USA">United States</SelectItem>
-                    <SelectItem value="Nigeria">Nigeria</SelectItem>
+                    {availableRegions.map((reg) => (
+                      <SelectItem key={reg.value} value={reg.value}>
+                        {reg.label}
+                      </SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </div>

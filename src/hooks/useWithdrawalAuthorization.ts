@@ -98,16 +98,19 @@ export function useRequestWithdrawalAuthorization() {
       metadata?: Record<string, unknown>;
     }) => {
       const fingerprint = await getDeviceFingerprint();
-      const { data, error } = await supabase.rpc("request_withdrawal_authorization" as never, {
-        _request_type: input.requestType,
-        _amount: input.amount,
-        _currency: input.currency,
-        _subject_user_id: input.subjectUserId ?? null,
-        _destination_ref: input.destinationRef ?? null,
-        _device_fingerprint: fingerprint,
-        _user_agent: getUserAgentSummary(),
-        _metadata: (input.metadata ?? {}) as never,
-      } as never);
+      const { data, error } = await supabase.functions.invoke("withdrawal-authorizations", {
+        body: {
+          action: "request",
+          request_type: input.requestType,
+          amount: input.amount,
+          currency: input.currency,
+          subject_user_id: input.subjectUserId ?? null,
+          destination_ref: input.destinationRef ?? null,
+          device_fingerprint: fingerprint,
+          user_agent: getUserAgentSummary(),
+          metadata: input.metadata ?? {},
+        },
+      });
       if (error) throw error;
       const authorization = data as unknown as {
         id: string;
@@ -177,12 +180,15 @@ export function useWithdrawalAuthorizationQueue(status: WithdrawalAuthStatus | "
     queryKey: ["withdrawal-authorizations", status],
     refetchInterval: 20_000,
     queryFn: async (): Promise<WithdrawalAuthorization[]> => {
-      const { data, error } = await supabase.rpc("admin_list_withdrawal_authorizations" as never, {
-        _status: status === "all" ? null : status,
-        _limit: 100,
-      } as never);
+      const { data, error } = await supabase.functions.invoke("withdrawal-authorizations", {
+        body: {
+          action: "admin_list",
+          status: status === "all" ? null : status,
+          limit: 100,
+        },
+      });
       if (error) throw error;
-      return (data ?? []) as unknown as WithdrawalAuthorization[];
+      return ((data as any)?.authorizations ?? []) as WithdrawalAuthorization[];
     },
   });
 }
@@ -198,11 +204,14 @@ export function useDecideWithdrawalAuthorization() {
       amount?: number;
       currency?: string;
     }) => {
-      const { data, error } = await supabase.rpc("decide_withdrawal_authorization" as never, {
-        _id: input.id,
-        _decision: input.decision,
-        _reason: input.reason ?? null,
-      } as never);
+      const { data, error } = await supabase.functions.invoke("withdrawal-authorizations", {
+        body: {
+          action: "decide",
+          authorization_id: input.id,
+          decision: input.decision,
+          reason: input.reason ?? null,
+        },
+      });
       if (error) throw error;
       const result = data as unknown as { ok: boolean; error?: string };
       if (!result?.ok) throw new Error(result?.error ?? "Decision failed");
@@ -229,13 +238,16 @@ export function useWithdrawalRiskPreview() {
   return useCallback(
     async (userId: string, amount: number, currency: string, requestType: WithdrawalRequestType) => {
       const fingerprint = await getDeviceFingerprint();
-      const { data, error } = await supabase.rpc("evaluate_withdrawal_risk" as never, {
-        _user_id: userId,
-        _amount: amount,
-        _currency: currency,
-        _device_fingerprint: fingerprint,
-        _request_type: requestType,
-      } as never);
+      const { data, error } = await supabase.functions.invoke("withdrawal-authorizations", {
+        body: {
+          action: "risk_preview",
+          user_id: userId,
+          amount,
+          currency,
+          device_fingerprint: fingerprint,
+          request_type: requestType,
+        },
+      });
       if (error) throw error;
       return data as unknown as WithdrawalRisk;
     },

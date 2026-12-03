@@ -34,19 +34,11 @@ const downloadBlob = (filename: string, body: string, type = 'text/markdown;char
 const slug = (value: string) =>
   value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'item';
 
-/** Content rows store regions inconsistently ("all", "NG", "USA"), so normalise before filtering. */
-const REGION_ALIASES: Record<string, string[]> = {
-  Nigeria: ['nigeria', 'ng', 'nga'],
-  USA: ['usa', 'us', 'united states'],
-};
-
-const matchesRegion = (region: string | null, country: string) => {
-  if (!region) return true;
-  const value = region.trim().toLowerCase();
-  if (!value || value === 'all' || value === 'global') return true;
-  if (value === country.toLowerCase()) return true;
-  return (REGION_ALIASES[country] ?? []).includes(value);
-};
+import {
+  buildRegionalCacheKey,
+  isDocumentVisibleForRegion,
+  normalizeRegionAgainstAllowList,
+} from '@/lib/regional-document-isolation';
 
 const kindMeta = {
   agreement: { label: 'Agreement', icon: FileText },
@@ -60,32 +52,39 @@ interface StaffOnboardingDownloadsProps {
 
 /**
  * Onboarding download centre for staff dashboards.
- * Surfaces the onboarding pack (agreements, training scripts, guided tours)
- * so admins, assistants and support staff never leave the installed admin PWA.
+ * Surfaces strictly region-authorized agreements, training scripts and guided
+ * tours for the active operating region. Unclassified records fail closed.
  */
 export const StaffOnboardingDownloads = ({ defaultCollapsed = false }: StaffOnboardingDownloadsProps = {}) => {
-  const { country } = useRegion();
+  const { country, availableRegions } = useRegion();
+  const resolvedRegion = normalizeRegionAgainstAllowList(country, availableRegions) ?? '';
   const [busy, setBusy] = useState(false);
   const [isCollapsed, setIsCollapsed] = useState(defaultCollapsed);
 
   const { data, isLoading, isError, refetch } = useQuery({
-    queryKey: ['staff-onboarding-downloads', country],
+    queryKey: buildRegionalCacheKey('staff-onboarding-downloads', resolvedRegion),
+    enabled: Boolean(resolvedRegion),
     queryFn: async (): Promise<OnboardingItem[]> => {
+      if (!resolvedRegion) return [];
+
       const [agreements, training, tours] = await Promise.all([
         supabase
           .from('legal_agreement_templates')
           .select('id, title, agreement_type, version, region, content')
           .eq('is_active', true)
+          .eq('region', resolvedRegion)
           .order('title'),
         supabase
           .from('training_modules')
           .select('id, title, description, module_order, script_content, region, duration_minutes')
           .eq('is_active', true)
+          .or(`region.eq.${resolvedRegion},region.eq.all`)
           .order('module_order'),
         supabase
           .from('tour_step_configs')
           .select('id, tour_name, country, steps')
           .eq('is_active', true)
+          .eq('country', resolvedRegion)
           .order('tour_name'),
       ]);
 
@@ -95,6 +94,9 @@ export const StaffOnboardingDownloads = ({ defaultCollapsed = false }: StaffOnbo
       const items: OnboardingItem[] = [];
 
       (agreements.data ?? []).forEach((row) => {
+        if (!isDocumentVisibleForRegion({ region: row.region }, resolvedRegion, availableRegions, { allowGlobal: false })) {
+          return;
+        }
         items.push({
           id: `agreement-${row.id}`,
           kind: 'agreement',
@@ -102,11 +104,14 @@ export const StaffOnboardingDownloads = ({ defaultCollapsed = false }: StaffOnbo
           subtitle: `${row.agreement_type} · v${row.version}`,
           region: row.region ?? null,
           filename: `${slug(row.title)}-v${row.version}.md`,
-          body: `# ${row.title}\n\nType: ${row.agreement_type}\nVersion: ${row.version}\nRegion: ${row.region ?? 'All regions'}\n\n---\n\n${row.content ?? ''}\n`,
+          body: `# ${row.title}\n\nType: ${row.agreement_type}\nVersion: ${row.version}\nRegion: ${row.region}\n\n---\n\n${row.content ?? ''}\n`,
         });
       });
 
       (training.data ?? []).forEach((row) => {
+        if (!isDocumentVisibleForRegion({ region: row.region }, resolvedRegion, availableRegions, { allowGlobal: true })) {
+          return;
+        }
         items.push({
           id: `training-${row.id}`,
           kind: 'training',
@@ -119,6 +124,9 @@ export const StaffOnboardingDownloads = ({ defaultCollapsed = false }: StaffOnbo
       });
 
       (tours.data ?? []).forEach((row) => {
+        if (!isDocumentVisibleForRegion({ country: row.country }, resolvedRegion, availableRegions, { allowGlobal: false })) {
+          return;
+        }
         items.push({
           id: `tour-${row.id}`,
           kind: 'tour',
@@ -136,9 +144,16 @@ export const StaffOnboardingDownloads = ({ defaultCollapsed = false }: StaffOnbo
   });
 
   const items = useMemo(() => {
-    if (!data) return [];
-    return data.filter((item) => matchesRegion(item.region, country));
-  }, [data, country]);
+    if (!data || !resolvedRegion) return [];
+    return data.filter((item) =>
+      isDocumentVisibleForRegion(
+        { region: item.region },
+        resolvedRegion,
+        availableRegions,
+        { allowGlobal: item.kind === 'training' },
+      ),
+    );
+  }, [data, resolvedRegion, availableRegions]);
 
   const handleDownload = (item: OnboardingItem) => {
     try {

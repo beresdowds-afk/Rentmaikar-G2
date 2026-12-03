@@ -91,8 +91,13 @@ export const SubscriptionManagement = () => {
   };
 
   const togglePlanStatus = async (plan: SubscriptionPlan) => {
-    const { error } = await supabase.from("subscription_plans")
-      .update({ is_active: !plan.is_active }).eq("id", plan.id);
+    const { error } = await supabase.functions.invoke("admin-financials", {
+      body: {
+        action: "toggle_subscription_plan",
+        plan_id: plan.id,
+        is_active: !plan.is_active,
+      },
+    });
     if (error) return toast.error("Failed to update plan");
     toast.success(`${plan.name} ${plan.is_active ? "deactivated" : "activated"}`);
     setPlans(prev => prev.map(p => p.id === plan.id ? { ...p, is_active: !p.is_active } : p));
@@ -128,12 +133,16 @@ export const SubscriptionManagement = () => {
   const confirmCancel = async () => {
     if (!cancelTarget) return;
     setCancelling(true);
-    const { data, error } = await supabase.rpc("admin_cancel_subscription", {
-      _subscription_id: cancelTarget.id, _reason: cancelReason || null,
+    const { data, error } = await supabase.functions.invoke("admin-financials", {
+      body: {
+        action: "cancel_subscription",
+        subscription_id: cancelTarget.id,
+        reason: cancelReason || null,
+      },
     });
     setCancelling(false);
     if (error) return toast.error(error.message || "Cancel failed");
-    const cascaded = (data as any)?.[0]?.cascaded_ids?.length || 0;
+    const cascaded = (data as any)?.rows?.[0]?.cascaded_ids?.length || 0;
     toast.success(cascaded
       ? `Subscription cancelled. Also ended ${cascaded} dependent insurance sub(s).`
       : "Subscription cancelled with immediate effect.");

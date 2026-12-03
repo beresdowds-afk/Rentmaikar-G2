@@ -6,9 +6,9 @@ import {
   type SyncedDisruptionPolicy,
 } from '@/lib/onboarding-sync';
 
-export function useSyncedDisruptionPolicy(customRegion?: 'USA' | 'Nigeria') {
+export function useSyncedDisruptionPolicy(customRegion?: string) {
   const { country } = useRegion();
-  const effectiveRegion: 'USA' | 'Nigeria' = customRegion || (country === 'Nigeria' ? 'Nigeria' : 'USA');
+  const effectiveRegion: string = (customRegion || country || '').trim();
 
   const [policy, setPolicy] = useState<SyncedDisruptionPolicy>(() =>
     getSyncedDisruptionPolicy(effectiveRegion)
@@ -19,7 +19,7 @@ export function useSyncedDisruptionPolicy(customRegion?: 'USA' | 'Nigeria') {
 
     const handleSync = (e: Event) => {
       const detail = (e as CustomEvent<SyncedDisruptionPolicy>).detail;
-      if (!detail || detail.region === effectiveRegion || detail.region === 'All') {
+      if (!detail || detail.region.toLowerCase() === effectiveRegion.toLowerCase()) {
         setPolicy(getSyncedDisruptionPolicy(effectiveRegion));
       }
     };

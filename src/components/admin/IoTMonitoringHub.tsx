@@ -30,6 +30,14 @@ import {
   TELEMETRY_SCHEDULES,
   ALERT_RULES,
   MONITORING_THRESHOLDS,
+  MONITORING_THRESHOLD_DESCRIPTORS,
+  getLastWillConfig,
+  isValidMqttQoS,
+  validateTelemetryConfiguration,
+  type AlertRule,
+  type LastWillConfig,
+  type MonitoringThresholdsConfig,
+  type TelemetrySchedulesConfig,
 } from '@/lib/telemetry-scheduler';
 import {
   EMQX_PROFILES,
@@ -42,6 +50,8 @@ import {
   EMQX_RECOMMENDED_PORTS,
   DATA_RETENTION_TIERS,
   RETENTION_CLEANUP_RULES,
+  getEMQXClientConfig,
+  type EMQXClientConfig,
 } from '@/lib/emqx-config';
 
 // ── Types ──────────────────────────────────────────────────
@@ -79,11 +89,30 @@ interface AccidentRecord {
   created_at: string;
 }
 
+type BadgeVariant = 'default' | 'secondary' | 'destructive' | 'outline';
+
+export interface IoTMonitoringConfigOverride {
+  schedules?: Partial<TelemetrySchedulesConfig> | null;
+  thresholds?: Partial<MonitoringThresholdsConfig> | null;
+  alertRules?: readonly AlertRule[] | null;
+  emqxSessionConfig?: Partial<EMQXClientConfig> | null;
+  lastWillConfig?: Partial<LastWillConfig> | null;
+}
+
+export interface IoTMonitoringHubProps {
+  telemetryConfig?: IoTMonitoringConfigOverride;
+}
+
+const DEFAULT_EMQX_SESSION_CONFIG = getEMQXClientConfig('production');
+const DEFAULT_LWT_CONFIG = getLastWillConfig('{clientId}');
+
 // ── Helpers ────────────────────────────────────────────────
 
 const timeAgo = (dateStr: string | null) => {
   if (!dateStr) return 'Never';
-  const diff = Date.now() - new Date(dateStr).getTime();
+  const parsedMs = new Date(dateStr).getTime();
+  if (!Number.isFinite(parsedMs)) return 'Unknown';
+  const diff = Date.now() - parsedMs;
   const mins = Math.floor(diff / 60000);
   if (mins < 1) return 'Just now';
   if (mins < 60) return `${mins}m ago`;
@@ -91,7 +120,7 @@ const timeAgo = (dateStr: string | null) => {
   return `${Math.floor(mins / 1440)}d ago`;
 };
 
-const severityColor = (s: string) => {
+const severityColor = (s: string): BadgeVariant => {
   switch (s) {
     case 'critical': return 'destructive';
     case 'warning': return 'secondary';
@@ -108,9 +137,117 @@ const severityIcon = (s: string) => {
   }
 };
 
+const formatDurationFromMs = (ms: number): string => {
+  if (ms >= 60_000 && ms % 60_000 === 0) {
+    return `${ms / 60_000} min`;
+  }
+  if (ms >= 1_000 && ms % 1_000 === 0) {
+    return `${ms / 1_000}s`;
+  }
+  return `${ms} ms`;
+};
+
+const formatSessionExpiry = (seconds: number): string => {
+  if (seconds >= 3600 && seconds % 3600 === 0) {
+    const hours = seconds / 3600;
+    return `${hours} ${hours === 1 ? 'hour' : 'hours'}`;
+  }
+  if (seconds >= 60 && seconds % 60 === 0) {
+    return `${seconds / 60} min`;
+  }
+  return `${seconds}s`;
+};
+
+const safeStringifyPayload = (payload: unknown): string => {
+  try {
+    return JSON.stringify(payload ?? {}, null, 1).slice(0, 200);
+  } catch {
+    return '[Unserializable payload]';
+  }
+};
+
+const isDeviceOffline = (lastPing: string | null, timeoutMs: number | null): boolean => {
+  if (!lastPing) return true;
+  if (timeoutMs === null || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return false;
+  const parsedMs = new Date(lastPing).getTime();
+  if (!Number.isFinite(parsedMs)) return true;
+  return Date.now() - parsedMs > timeoutMs;
+};
+
+const ConfigurationUnavailableNotice = ({
+  title,
+  detail,
+}: {
+  title: string;
+  detail: string;
+}) => (
+  <div
+    role="status"
+    className="flex items-start gap-2.5 p-3 rounded-lg border border-amber-500/40 bg-amber-500/5 text-xs"
+  >
+    <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+    <div>
+      <p className="font-medium text-foreground">{title} — Configuration Unavailable</p>
+      <p className="text-muted-foreground mt-0.5">{detail}</p>
+    </div>
+  </div>
+);
+
 // ── Component ──────────────────────────────────────────────
 
-export const IoTMonitoringHub = () => {
+export const IoTMonitoringHub = ({ telemetryConfig }: IoTMonitoringHubProps = {}) => {
+  const schedules =
+    telemetryConfig && 'schedules' in telemetryConfig ? telemetryConfig.schedules : TELEMETRY_SCHEDULES;
+  const thresholds =
+    telemetryConfig && 'thresholds' in telemetryConfig ? telemetryConfig.thresholds : MONITORING_THRESHOLDS;
+  const alertRules =
+    telemetryConfig && 'alertRules' in telemetryConfig ? telemetryConfig.alertRules : ALERT_RULES;
+  const emqxSessionConfig =
+    telemetryConfig && 'emqxSessionConfig' in telemetryConfig
+      ? telemetryConfig.emqxSessionConfig
+      : DEFAULT_EMQX_SESSION_CONFIG;
+  const lastWillConfig =
+    telemetryConfig && 'lastWillConfig' in telemetryConfig
+      ? telemetryConfig.lastWillConfig
+      : DEFAULT_LWT_CONFIG;
+
+  const configValidation = useMemo(
+    () =>
+      validateTelemetryConfiguration({
+        schedules,
+        thresholds,
+        alertRules,
+      }),
+    [schedules, thresholds, alertRules],
+  );
+
+  const resolvedOfflineTimeoutMs = useMemo(() => {
+    if (
+      thresholds &&
+      typeof thresholds.vehicleOfflineTimeoutMs === 'number' &&
+      Number.isFinite(thresholds.vehicleOfflineTimeoutMs) &&
+      thresholds.vehicleOfflineTimeoutMs > 0
+    ) {
+      return thresholds.vehicleOfflineTimeoutMs;
+    }
+    if (
+      thresholds &&
+      typeof thresholds.offlineTimeoutSeconds === 'number' &&
+      Number.isFinite(thresholds.offlineTimeoutSeconds) &&
+      thresholds.offlineTimeoutSeconds > 0
+    ) {
+      return thresholds.offlineTimeoutSeconds * 1000;
+    }
+    return null;
+  }, [thresholds]);
+
+  const resolvedLowBatteryPercent =
+    thresholds &&
+    typeof thresholds.lowBatteryPercent === 'number' &&
+    Number.isFinite(thresholds.lowBatteryPercent)
+      ? thresholds.lowBatteryPercent
+      : 15;
+
   const [activeTab, setActiveTab] = useState('overview');
   const [devices, setDevices] = useState<DeviceSummary[]>([]);
   const [telemetryLogs, setTelemetryLogs] = useState<TelemetryEvent[]>([]);
@@ -120,9 +257,13 @@ export const IoTMonitoringHub = () => {
   const [telemetryFilter, setTelemetryFilter] = useState<string>('all');
   const [rulesOverride, setRulesOverride] = useState<Record<string, boolean>>(() => {
     const initial: Record<string, boolean> = {};
-    ALERT_RULES.forEach((r) => {
-      initial[r.id] = true;
-    });
+    if (Array.isArray(alertRules)) {
+      alertRules.forEach((r) => {
+        if (r && typeof r.id === 'string') {
+          initial[r.id] = typeof r.enabled === 'boolean' ? r.enabled : true;
+        }
+      });
+    }
     return initial;
   });
 
@@ -154,12 +295,9 @@ export const IoTMonitoringHub = () => {
 
   const stats = useMemo(() => {
     const linked = devices.filter(d => d.is_linked);
-    const online = linked.filter(d => d.status === 'active');
-    const offline = linked.filter(d => {
-      if (!d.last_ping) return true;
-      return Date.now() - new Date(d.last_ping).getTime() > MONITORING_THRESHOLDS.vehicleOfflineTimeoutMs;
-    });
-    const lowBattery = linked.filter(d => d.battery_level !== null && d.battery_level < 15);
+    const offline = linked.filter(d => isDeviceOffline(d.last_ping, resolvedOfflineTimeoutMs));
+    const online = linked.filter(d => d.status === 'active' && !isDeviceOffline(d.last_ping, resolvedOfflineTimeoutMs));
+    const lowBattery = linked.filter(d => d.battery_level !== null && d.battery_level < resolvedLowBatteryPercent);
     const criticalAccidents = accidents.filter(a => a.severity === 'critical' || a.event_type === 'sudden_deceleration');
 
     return {
@@ -172,12 +310,18 @@ export const IoTMonitoringHub = () => {
       accidentEvents: accidents.length,
       criticalAccidents: criticalAccidents.length,
     };
-  }, [devices, telemetryLogs, accidents]);
+  }, [devices, telemetryLogs, accidents, resolvedOfflineTimeoutMs, resolvedLowBatteryPercent]);
 
   const filteredTelemetry = useMemo(() => {
     if (telemetryFilter === 'all') return telemetryLogs;
-    return telemetryLogs.filter(t => t.data_type.includes(telemetryFilter));
+    return telemetryLogs.filter(t => (t.data_type || '').includes(telemetryFilter));
   }, [telemetryLogs, telemetryFilter]);
+
+  const gpsSchedule = schedules?.GPS;
+  const engineSchedule = schedules?.ENGINE;
+  const diagnosticsSchedule = schedules?.DIAGNOSTICS;
+  const accidentSchedule = schedules?.ACCIDENT;
+  const batchSchedule = schedules?.BATCH;
 
   // ── Render ─────────────────────────────────────────────
 
@@ -245,7 +389,7 @@ export const IoTMonitoringHub = () => {
               </div>
               <Battery className="h-8 w-8 text-yellow-500/60" />
             </div>
-            <p className="text-[10px] text-muted-foreground mt-1">Below 15% threshold</p>
+            <p className="text-[10px] text-muted-foreground mt-1">Below {resolvedLowBatteryPercent}% threshold</p>
           </CardContent>
         </Card>
 
@@ -347,7 +491,7 @@ export const IoTMonitoringHub = () => {
                       </TableRow>
                     ) : (
                       devices.filter(d => d.is_linked).map(device => {
-                        const isOffline = !device.last_ping || Date.now() - new Date(device.last_ping).getTime() > MONITORING_THRESHOLDS.vehicleOfflineTimeoutMs;
+                        const isOffline = isDeviceOffline(device.last_ping, resolvedOfflineTimeoutMs);
                         return (
                           <TableRow key={device.id}>
                             <TableCell>
@@ -438,28 +582,29 @@ export const IoTMonitoringHub = () => {
                 ) : (
                   <div className="space-y-2">
                     {filteredTelemetry.map(event => {
-                      const isAlert = event.data_type.includes('health_alert') || event.data_type.includes('accident');
+                      const dataType = event.data_type || 'unknown';
+                      const isAlert = dataType.includes('health_alert') || dataType.includes('accident');
                       return (
                         <div key={event.id} className={`flex items-start gap-3 p-3 rounded-lg border ${isAlert ? 'border-destructive/30 bg-destructive/5' : 'bg-muted/30'}`}>
                           <div className="mt-0.5">
-                            {event.data_type.includes('gps') && <MapPin className="h-4 w-4 text-blue-500" />}
-                            {event.data_type.includes('engine') && <Gauge className="h-4 w-4 text-orange-500" />}
-                            {event.data_type.includes('diagnostics') && <Thermometer className="h-4 w-4 text-purple-500" />}
-                            {event.data_type.includes('health_alert') && <AlertTriangle className="h-4 w-4 text-red-500" />}
-                            {event.data_type.includes('accident') && <Siren className="h-4 w-4 text-red-600" />}
-                            {event.data_type.includes('batch') && <BarChart3 className="h-4 w-4 text-muted-foreground" />}
-                            {!['gps', 'engine', 'diagnostics', 'health_alert', 'accident', 'batch'].some(t => event.data_type.includes(t)) && <Radio className="h-4 w-4 text-muted-foreground" />}
+                            {dataType.includes('gps') && <MapPin className="h-4 w-4 text-blue-500" />}
+                            {dataType.includes('engine') && <Gauge className="h-4 w-4 text-orange-500" />}
+                            {dataType.includes('diagnostics') && <Thermometer className="h-4 w-4 text-purple-500" />}
+                            {dataType.includes('health_alert') && <AlertTriangle className="h-4 w-4 text-red-500" />}
+                            {dataType.includes('accident') && <Siren className="h-4 w-4 text-red-600" />}
+                            {dataType.includes('batch') && <BarChart3 className="h-4 w-4 text-muted-foreground" />}
+                            {!['gps', 'engine', 'diagnostics', 'health_alert', 'accident', 'batch'].some(t => dataType.includes(t)) && <Radio className="h-4 w-4 text-muted-foreground" />}
                           </div>
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center gap-2 flex-wrap">
-                              <Badge variant="outline" className="text-[10px]">{event.data_type}</Badge>
-                              <span className="text-[10px] text-muted-foreground">{event.vehicle_id.slice(0, 12)}...</span>
+                              <Badge variant="outline" className="text-[10px]">{dataType}</Badge>
+                              <span className="text-[10px] text-muted-foreground">{(event.vehicle_id || 'unknown').slice(0, 12)}...</span>
                             </div>
                             {event.mqtt_topic && (
                               <p className="text-[10px] text-muted-foreground font-mono mt-0.5 truncate">{event.mqtt_topic}</p>
                             )}
                             <pre className="text-[11px] text-foreground/80 mt-1 whitespace-pre-wrap break-all max-h-20 overflow-hidden">
-                              {JSON.stringify(event.payload, null, 1).slice(0, 200)}
+                              {safeStringifyPayload(event.payload)}
                             </pre>
                           </div>
                           <span className="text-[10px] text-muted-foreground whitespace-nowrap">
@@ -589,28 +734,28 @@ export const IoTMonitoringHub = () => {
                               <Badge variant="outline" className="text-xs capitalize gap-1">
                                 {a.event_type === 'sudden_deceleration' && <Zap className="h-3 w-3" />}
                                 {a.event_type === 'rollover' && <RefreshCw className="h-3 w-3" />}
-                                {a.event_type.replace(/_/g, ' ')}
+                                {(a.event_type || 'unknown').replace(/_/g, ' ')}
                               </Badge>
                             </TableCell>
                             <TableCell>
-                              <Badge variant={severityColor(a.severity) as any} className="gap-1 text-xs">
+                              <Badge variant={severityColor(a.severity)} className="gap-1 text-xs">
                                 {severityIcon(a.severity)}
-                                {a.severity}
+                                {a.severity || 'info'}
                               </Badge>
                             </TableCell>
                             <TableCell className="text-sm font-mono">
-                              {a.total_g ? `${a.total_g.toFixed(1)}G` : '—'}
+                              {typeof a.total_g === 'number' && Number.isFinite(a.total_g) ? `${a.total_g.toFixed(1)}G` : '—'}
                             </TableCell>
                             <TableCell className="text-sm">
-                              {a.speed_at_event !== null ? `${a.speed_at_event} mph` : '—'}
+                              {a.speed_at_event !== null && Number.isFinite(a.speed_at_event) ? `${a.speed_at_event} mph` : '—'}
                             </TableCell>
                             <TableCell className="text-xs">
-                              {a.latitude && a.longitude ? (
+                              {typeof a.latitude === 'number' && typeof a.longitude === 'number' ? (
                                 <span className="text-muted-foreground">{a.latitude.toFixed(4)}, {a.longitude.toFixed(4)}</span>
                               ) : '—'}
                             </TableCell>
                             <TableCell className="text-xs text-muted-foreground">
-                              {a.vehicle_id.slice(0, 8)}...
+                              {(a.vehicle_id || 'unknown').slice(0, 8)}...
                             </TableCell>
                           </TableRow>
                         ))
@@ -636,45 +781,77 @@ export const IoTMonitoringHub = () => {
               </CardDescription>
             </CardHeader>
             <CardContent>
-              <div className="space-y-3">
-                {ALERT_RULES.map(rule => (
-                  <div key={rule.id} className="flex items-center justify-between p-4 rounded-lg border bg-card">
-                    <div className="flex items-center gap-4">
-                      <div className={`w-10 h-10 rounded-lg flex items-center justify-center ${rule.source === 'gps' ? 'bg-blue-500/10 text-blue-500' : rule.source === 'engine' ? 'bg-orange-500/10 text-orange-500' : rule.source === 'diagnostics' ? 'bg-purple-500/10 text-purple-500' : 'bg-red-500/10 text-red-500'}`}>
-                        {rule.source === 'gps' && <MapPin className="h-5 w-5" />}
-                        {rule.source === 'engine' && <Gauge className="h-5 w-5" />}
-                        {rule.source === 'diagnostics' && <Thermometer className="h-5 w-5" />}
-                        {rule.source === 'accident' && <Siren className="h-5 w-5" />}
-                      </div>
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <p className="font-medium text-sm">{rule.name}</p>
-                          <Badge variant="outline" className="text-[10px] capitalize">{rule.source}</Badge>
+              {!Array.isArray(alertRules) ? (
+                <ConfigurationUnavailableNotice
+                  title="Alert Rules"
+                  detail="ALERT_RULES configuration is unavailable. Incoming rule controls cannot be displayed."
+                />
+              ) : alertRules.length === 0 ? (
+                <div className="text-center py-8 text-sm text-muted-foreground">
+                  No telemetry alert rules are currently configured.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {alertRules.map(rule => {
+                    const ruleCategory = rule.category ?? rule.source ?? 'diagnostics';
+                    const isEnabled = rulesOverride[rule.id] ?? (typeof rule.enabled === 'boolean' ? rule.enabled : true);
+                    const conditionSummary =
+                      typeof rule.metric === 'string' && typeof rule.threshold === 'number'
+                        ? `${rule.metric} ${rule.condition} ${rule.threshold}${rule.unit ? ` ${rule.unit}` : ''}`
+                        : null;
+                    const descriptionText =
+                      rule.description || (conditionSummary ? `Triggers when ${conditionSummary}.` : 'Rule description unavailable.');
+
+                    return (
+                      <div key={rule.id} className="flex items-center justify-between p-4 rounded-lg border bg-card">
+                        <div className="flex items-center gap-4">
+                          <div className={`w-10 h-10 rounded-lg flex items-center justify-center ${ruleCategory === 'gps' ? 'bg-blue-500/10 text-blue-500' : ruleCategory === 'engine' ? 'bg-orange-500/10 text-orange-500' : ruleCategory === 'diagnostics' ? 'bg-purple-500/10 text-purple-500' : 'bg-red-500/10 text-red-500'}`}>
+                            {ruleCategory === 'gps' && <MapPin className="h-5 w-5" />}
+                            {ruleCategory === 'engine' && <Gauge className="h-5 w-5" />}
+                            {ruleCategory === 'diagnostics' && <Thermometer className="h-5 w-5" />}
+                            {(ruleCategory === 'accident' || ruleCategory === 'security') && <Siren className="h-5 w-5" />}
+                          </div>
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <p className="font-medium text-sm">{rule.name}</p>
+                              <Badge variant="outline" className="text-[10px] capitalize">{ruleCategory}</Badge>
+                              <Badge variant={severityColor(rule.severity)} className="text-[10px] capitalize">{rule.severity}</Badge>
+                              {conditionSummary && (
+                                <code className="text-[10px] bg-muted px-1.5 py-0.5 rounded font-mono">{conditionSummary}</code>
+                              )}
+                            </div>
+                            <p className="text-xs text-muted-foreground mt-0.5">{descriptionText}</p>
+                          </div>
                         </div>
-                        <p className="text-xs text-muted-foreground">{rule.description}</p>
+                        <div className="flex items-center gap-3">
+                          <Badge variant={isEnabled ? 'default' : 'secondary'} className="text-xs">
+                            {isEnabled ? 'Active' : 'Disabled'}
+                          </Badge>
+                          <Switch
+                            checked={isEnabled}
+                            onCheckedChange={(val) => {
+                              setRulesOverride((prev) => ({ ...prev, [rule.id]: val }));
+                            }}
+                            aria-label={`${rule.name} — alert rule switch`}
+                          />
+                        </div>
                       </div>
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <Badge variant={(rulesOverride[rule.id] ?? rule.enabled) ? 'default' : 'secondary'} className="text-xs">
-                        {(rulesOverride[rule.id] ?? rule.enabled) ? 'Active' : 'Disabled'}
-                      </Badge>
-                      <Switch
-                        checked={rulesOverride[rule.id] ?? true}
-                        onCheckedChange={(val) => {
-                          setRulesOverride((prev) => ({ ...prev, [rule.id]: val }));
-                        }}
-                        aria-label={`${rule.name} — alert rule switch`}
-                      />
-                    </div>
-                  </div>
-                ))}
-              </div>
+                    );
+                  })}
+                </div>
+              )}
             </CardContent>
           </Card>
         </TabsContent>
 
         {/* ── SCHEDULES & QoS ──────────────────────────── */}
-        <TabsContent value="schedules">
+        <TabsContent value="schedules" className="space-y-4">
+          {!configValidation.valid && (
+            <ConfigurationUnavailableNotice
+              title="Partial Telemetry Configuration"
+              detail={`Some telemetry configuration values are unavailable or invalid (${configValidation.issues.length} issue${configValidation.issues.length === 1 ? '' : 's'}). Unaffected sections remain operational.`}
+            />
+          )}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {/* Telemetry Schedules */}
             <Card>
@@ -685,64 +862,111 @@ export const IoTMonitoringHub = () => {
                 </CardTitle>
               </CardHeader>
               <CardContent className="space-y-4">
-                <div className="p-3 rounded-lg border space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <MapPin className="h-4 w-4 text-blue-500" />
-                      <span className="font-medium text-sm">GPS Location</span>
+                {gpsSchedule && isValidMqttQoS(gpsSchedule.qos) && Number.isFinite(gpsSchedule.parkedIntervalMs) && Number.isFinite(gpsSchedule.movingIntervalMs) ? (
+                  <div className="p-3 rounded-lg border space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <MapPin className="h-4 w-4 text-blue-500" />
+                        <span className="font-medium text-sm">{gpsSchedule.label || 'GPS Location'}</span>
+                      </div>
+                      <Badge>QoS {gpsSchedule.qos}</Badge>
                     </div>
-                    <Badge>QoS {TELEMETRY_SCHEDULES.GPS.qos}</Badge>
+                    <div className="text-xs text-muted-foreground space-y-1">
+                      <p>Parked: Every {formatDurationFromMs(gpsSchedule.parkedIntervalMs)}</p>
+                      <p>Moving: Every {formatDurationFromMs(gpsSchedule.movingIntervalMs)}</p>
+                      <p>Motion threshold: {gpsSchedule.movingThresholdMph} mph</p>
+                      <p>{gpsSchedule.deliveryRequirement}</p>
+                    </div>
                   </div>
-                  <div className="text-xs text-muted-foreground space-y-1">
-                    <p>Parked: Every {TELEMETRY_SCHEDULES.GPS.parkedIntervalMs / 60000} min</p>
-                    <p>Moving: Every {TELEMETRY_SCHEDULES.GPS.movingIntervalMs / 1000}s</p>
-                    <p>Motion threshold: {TELEMETRY_SCHEDULES.GPS.movingThresholdMph} mph</p>
-                  </div>
-                </div>
+                ) : (
+                  <ConfigurationUnavailableNotice
+                    title="GPS Location Schedule"
+                    detail="TELEMETRY_SCHEDULES.GPS is missing or contains an invalid QoS or interval."
+                  />
+                )}
 
-                <div className="p-3 rounded-lg border space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <Gauge className="h-4 w-4 text-orange-500" />
-                      <span className="font-medium text-sm">Engine Telemetry</span>
+                {engineSchedule && isValidMqttQoS(engineSchedule.qos) && Number.isFinite(engineSchedule.intervalMs) ? (
+                  <div className="p-3 rounded-lg border space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <Gauge className="h-4 w-4 text-orange-500" />
+                        <span className="font-medium text-sm">{engineSchedule.label || 'Engine Telemetry'}</span>
+                      </div>
+                      <Badge>QoS {engineSchedule.qos}</Badge>
                     </div>
-                    <Badge>QoS {TELEMETRY_SCHEDULES.ENGINE.qos}</Badge>
+                    <div className="text-xs text-muted-foreground space-y-1">
+                      <p>Every {formatDurationFromMs(engineSchedule.intervalMs)}</p>
+                      <p>{engineSchedule.deliveryRequirement}</p>
+                    </div>
                   </div>
-                  <p className="text-xs text-muted-foreground">Every {TELEMETRY_SCHEDULES.ENGINE.intervalMs / 60000} min</p>
-                </div>
+                ) : (
+                  <ConfigurationUnavailableNotice
+                    title="Engine Telemetry Schedule"
+                    detail="TELEMETRY_SCHEDULES.ENGINE is missing or contains an invalid QoS or interval."
+                  />
+                )}
 
-                <div className="p-3 rounded-lg border space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <Thermometer className="h-4 w-4 text-purple-500" />
-                      <span className="font-medium text-sm">Diagnostics</span>
+                {diagnosticsSchedule && isValidMqttQoS(diagnosticsSchedule.qos) ? (
+                  <div className="p-3 rounded-lg border space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <Thermometer className="h-4 w-4 text-purple-500" />
+                        <span className="font-medium text-sm">{diagnosticsSchedule.label || 'Diagnostics'}</span>
+                      </div>
+                      <Badge>QoS {diagnosticsSchedule.qos}</Badge>
                     </div>
-                    <Badge>QoS {TELEMETRY_SCHEDULES.DIAGNOSTICS.qos}</Badge>
+                    <div className="text-xs text-muted-foreground space-y-1">
+                      <p>On occurrence (immediate)</p>
+                      <p>{diagnosticsSchedule.deliveryRequirement}</p>
+                    </div>
                   </div>
-                  <p className="text-xs text-muted-foreground">On occurrence (immediate)</p>
-                </div>
+                ) : (
+                  <ConfigurationUnavailableNotice
+                    title="Diagnostics Schedule"
+                    detail="TELEMETRY_SCHEDULES.DIAGNOSTICS is missing or contains an invalid QoS."
+                  />
+                )}
 
-                <div className="p-3 rounded-lg border space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <Siren className="h-4 w-4 text-red-500" />
-                      <span className="font-medium text-sm">Accident Events</span>
+                {accidentSchedule && isValidMqttQoS(accidentSchedule.qos) ? (
+                  <div className="p-3 rounded-lg border space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <Siren className="h-4 w-4 text-red-500" />
+                        <span className="font-medium text-sm">{accidentSchedule.label || 'Accident Events'}</span>
+                      </div>
+                      <Badge variant="destructive">QoS {accidentSchedule.qos}</Badge>
                     </div>
-                    <Badge variant="destructive">QoS {TELEMETRY_SCHEDULES.ACCIDENT.qos}</Badge>
+                    <p className="text-xs text-muted-foreground">
+                      {accidentSchedule.deliveryRequirement}
+                    </p>
                   </div>
-                  <p className="text-xs text-muted-foreground">Exactly-once delivery (critical)</p>
-                </div>
+                ) : (
+                  <ConfigurationUnavailableNotice
+                    title="Accident Events Schedule"
+                    detail="TELEMETRY_SCHEDULES.ACCIDENT is missing or contains an invalid QoS."
+                  />
+                )}
 
-                <div className="p-3 rounded-lg border space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <BarChart3 className="h-4 w-4 text-muted-foreground" />
-                      <span className="font-medium text-sm">Batch Upload</span>
+                {batchSchedule && isValidMqttQoS(batchSchedule.qos) && Number.isFinite(batchSchedule.maxRecordsPerBatch) ? (
+                  <div className="p-3 rounded-lg border space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <BarChart3 className="h-4 w-4 text-muted-foreground" />
+                        <span className="font-medium text-sm">{batchSchedule.label || 'Batch Upload'}</span>
+                      </div>
+                      <Badge>QoS {batchSchedule.qos}</Badge>
                     </div>
-                    <Badge>QoS {TELEMETRY_SCHEDULES.BATCH.qos}</Badge>
+                    <div className="text-xs text-muted-foreground space-y-1">
+                      <p>Max {batchSchedule.maxRecordsPerBatch} records per batch</p>
+                      <p>{batchSchedule.deliveryRequirement}</p>
+                    </div>
                   </div>
-                  <p className="text-xs text-muted-foreground">Max {TELEMETRY_SCHEDULES.BATCH.maxRecordsPerBatch} records per batch</p>
-                </div>
+                ) : (
+                  <ConfigurationUnavailableNotice
+                    title="Batch Upload Schedule"
+                    detail="TELEMETRY_SCHEDULES.BATCH is missing or contains an invalid QoS or batch ceiling."
+                  />
+                )}
               </CardContent>
             </Card>
 
@@ -754,36 +978,95 @@ export const IoTMonitoringHub = () => {
                     <Eye className="h-5 w-5" />
                     Monitoring Thresholds
                   </CardTitle>
+                  <CardDescription>
+                    Enforced client controls vs. advisory monitoring targets
+                  </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-3">
-                  <div className="flex items-center justify-between p-3 rounded-lg bg-muted/50">
-                    <div className="flex items-center gap-2">
-                      <WifiOff className="h-4 w-4 text-red-500" />
-                      <span className="text-sm">Offline Timeout</span>
-                    </div>
-                    <Badge variant="secondary">{MONITORING_THRESHOLDS.vehicleOfflineTimeoutMs / 60000} min</Badge>
-                  </div>
-                  <div className="flex items-center justify-between p-3 rounded-lg bg-muted/50">
-                    <div className="flex items-center gap-2">
-                      <TrendingUp className="h-4 w-4 text-yellow-500" />
-                      <span className="text-sm">Message Backlog Alert</span>
-                    </div>
-                    <Badge variant="secondary">{MONITORING_THRESHOLDS.messageBacklogThreshold.toLocaleString()} msgs</Badge>
-                  </div>
-                  <div className="flex items-center justify-between p-3 rounded-lg bg-muted/50">
-                    <div className="flex items-center gap-2">
-                      <Activity className="h-4 w-4 text-blue-500" />
-                      <span className="text-sm">Max Bandwidth/Vehicle/Hour</span>
-                    </div>
-                    <Badge variant="secondary">{MONITORING_THRESHOLDS.maxBandwidthPerVehiclePerHour / 1024 / 1024} MB</Badge>
-                  </div>
-                  <div className="flex items-center justify-between p-3 rounded-lg bg-muted/50">
-                    <div className="flex items-center gap-2">
-                      <Zap className="h-4 w-4 text-orange-500" />
-                      <span className="text-sm">Rate Limit</span>
-                    </div>
-                    <Badge variant="secondary">{MONITORING_THRESHOLDS.maxMessagesPerVehiclePerMinute} msgs/min</Badge>
-                  </div>
+                  {!thresholds ? (
+                    <ConfigurationUnavailableNotice
+                      title="Monitoring Thresholds"
+                      detail="MONITORING_THRESHOLDS configuration is unavailable."
+                    />
+                  ) : (
+                    <>
+                      <div className="flex items-center justify-between p-3 rounded-lg bg-muted/50">
+                        <div className="flex items-center gap-2">
+                          <WifiOff className="h-4 w-4 text-red-500" />
+                          <div>
+                            <span className="text-sm">{MONITORING_THRESHOLD_DESCRIPTORS.vehicleOfflineTimeoutMs.label}</span>
+                            <p className="text-[10px] text-muted-foreground">Enforced (dashboard offline detection)</p>
+                          </div>
+                        </div>
+                        <Badge variant="secondary">
+                          {resolvedOfflineTimeoutMs !== null ? formatDurationFromMs(resolvedOfflineTimeoutMs) : 'Unavailable'}
+                        </Badge>
+                      </div>
+                      <div className="flex items-center justify-between p-3 rounded-lg bg-muted/50">
+                        <div className="flex items-center gap-2">
+                          <TrendingUp className="h-4 w-4 text-yellow-500" />
+                          <div>
+                            <span className="text-sm">{MONITORING_THRESHOLD_DESCRIPTORS.messageBacklogThreshold.label}</span>
+                            <p className="text-[10px] text-muted-foreground">Monitoring target (advisory, EMQX receiveMaximum)</p>
+                          </div>
+                        </div>
+                        <Badge variant="secondary">
+                          {typeof thresholds.messageBacklogThreshold === 'number' && Number.isFinite(thresholds.messageBacklogThreshold)
+                            ? `${thresholds.messageBacklogThreshold.toLocaleString()} msgs`
+                            : 'Unavailable'}
+                        </Badge>
+                      </div>
+                      <div className="flex items-center justify-between p-3 rounded-lg bg-muted/50">
+                        <div className="flex items-center gap-2">
+                          <Activity className="h-4 w-4 text-blue-500" />
+                          <div>
+                            <span className="text-sm">{MONITORING_THRESHOLD_DESCRIPTORS.maxBandwidthPerVehiclePerHour.label}</span>
+                            <p className="text-[10px] text-muted-foreground">Enforced (per-vehicle hourly cap)</p>
+                          </div>
+                        </div>
+                        <Badge variant="secondary">
+                          {typeof thresholds.maxBandwidthPerVehiclePerHour === 'number' && Number.isFinite(thresholds.maxBandwidthPerVehiclePerHour)
+                            ? `${(thresholds.maxBandwidthPerVehiclePerHour / (1024 * 1024)).toFixed(0)} MB`
+                            : 'Unavailable'}
+                        </Badge>
+                      </div>
+                      <div className="flex items-center justify-between p-3 rounded-lg bg-muted/50">
+                        <div className="flex items-center gap-2">
+                          <Zap className="h-4 w-4 text-orange-500" />
+                          <div>
+                            <span className="text-sm">{MONITORING_THRESHOLD_DESCRIPTORS.maxMessagesPerVehiclePerMinute.label}</span>
+                            <p className="text-[10px] text-muted-foreground">Enforced (per-vehicle sliding-window cap)</p>
+                          </div>
+                        </div>
+                        <Badge variant="secondary">
+                          {typeof thresholds.maxMessagesPerVehiclePerMinute === 'number' && Number.isFinite(thresholds.maxMessagesPerVehiclePerMinute)
+                            ? `${thresholds.maxMessagesPerVehiclePerMinute} msgs/min`
+                            : 'Unavailable'}
+                        </Badge>
+                      </div>
+                      <Separator />
+                      <div className="text-[11px] text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 px-1">
+                        <span>
+                          Speed ceiling:{' '}
+                          <strong className="text-foreground">
+                            {typeof thresholds.maxSpeedMph === 'number' ? `${thresholds.maxSpeedMph} mph` : 'Unavailable'}
+                          </strong>
+                        </span>
+                        <span>
+                          Coolant ceiling:{' '}
+                          <strong className="text-foreground">
+                            {typeof thresholds.maxCoolantTempC === 'number' ? `${thresholds.maxCoolantTempC} °C` : 'Unavailable'}
+                          </strong>
+                        </span>
+                        <span>
+                          Min battery:{' '}
+                          <strong className="text-foreground">
+                            {typeof thresholds.minBatteryVolts === 'number' ? `${thresholds.minBatteryVolts} V` : 'Unavailable'}
+                          </strong>
+                        </span>
+                      </div>
+                    </>
+                  )}
                 </CardContent>
               </Card>
 
@@ -795,35 +1078,62 @@ export const IoTMonitoringHub = () => {
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="space-y-3 text-sm">
-                  <div className="flex justify-between">
-                    <span className="text-muted-foreground">Clean Session</span>
-                    <Badge variant="outline">false (persistent)</Badge>
-                  </div>
-                  <Separator />
-                  <div className="flex justify-between">
-                    <span className="text-muted-foreground">Session Expiry</span>
-                    <span className="font-medium">24 hours</span>
-                  </div>
-                  <Separator />
-                  <div className="flex justify-between">
-                    <span className="text-muted-foreground">Receive Maximum</span>
-                    <span className="font-medium">1,000 msgs</span>
-                  </div>
-                  <Separator />
-                  <div className="flex justify-between">
-                    <span className="text-muted-foreground">Last Will Topic</span>
-                    <code className="text-xs bg-muted px-1.5 py-0.5 rounded">.../status</code>
-                  </div>
-                  <Separator />
-                  <div className="flex justify-between">
-                    <span className="text-muted-foreground">Last Will QoS</span>
-                    <Badge>QoS 1</Badge>
-                  </div>
-                  <Separator />
-                  <div className="flex justify-between">
-                    <span className="text-muted-foreground">Last Will Retain</span>
-                    <Badge variant="outline">true</Badge>
-                  </div>
+                  {!emqxSessionConfig || !lastWillConfig ? (
+                    <ConfigurationUnavailableNotice
+                      title="Session & LWT Configuration"
+                      detail="EMQX session or Last Will configuration is unavailable."
+                    />
+                  ) : (
+                    <>
+                      <div className="flex justify-between">
+                        <span className="text-muted-foreground">Clean Session</span>
+                        <Badge variant="outline">
+                          {typeof emqxSessionConfig.clean === 'boolean'
+                            ? `${String(emqxSessionConfig.clean)} (${emqxSessionConfig.clean ? 'ephemeral' : 'persistent'})`
+                            : 'Unavailable'}
+                        </Badge>
+                      </div>
+                      <Separator />
+                      <div className="flex justify-between">
+                        <span className="text-muted-foreground">Session Expiry</span>
+                        <span className="font-medium">
+                          {typeof emqxSessionConfig.sessionExpiryInterval === 'number'
+                            ? formatSessionExpiry(emqxSessionConfig.sessionExpiryInterval)
+                            : 'Unavailable'}
+                        </span>
+                      </div>
+                      <Separator />
+                      <div className="flex justify-between">
+                        <span className="text-muted-foreground">Receive Maximum</span>
+                        <span className="font-medium">
+                          {typeof emqxSessionConfig.receiveMaximum === 'number'
+                            ? `${emqxSessionConfig.receiveMaximum.toLocaleString()} msgs`
+                            : 'Unavailable'}
+                        </span>
+                      </div>
+                      <Separator />
+                      <div className="flex justify-between">
+                        <span className="text-muted-foreground">Last Will Topic</span>
+                        <code className="text-xs bg-muted px-1.5 py-0.5 rounded">
+                          {lastWillConfig.topic || 'Unavailable'}
+                        </code>
+                      </div>
+                      <Separator />
+                      <div className="flex justify-between">
+                        <span className="text-muted-foreground">Last Will QoS</span>
+                        <Badge>
+                          {isValidMqttQoS(lastWillConfig.qos) ? `QoS ${lastWillConfig.qos}` : 'Unavailable'}
+                        </Badge>
+                      </div>
+                      <Separator />
+                      <div className="flex justify-between">
+                        <span className="text-muted-foreground">Last Will Retain</span>
+                        <Badge variant="outline">
+                          {typeof lastWillConfig.retain === 'boolean' ? String(lastWillConfig.retain) : 'Unavailable'}
+                        </Badge>
+                      </div>
+                    </>
+                  )}
                 </CardContent>
               </Card>
             </div>
@@ -1099,9 +1409,9 @@ export const IoTMonitoringHub = () => {
                       <Shield key="pm" className="h-5 w-5 text-red-500" />,
                     ];
                     return (
-                      <div key={tier.name} className={`p-4 rounded-lg border-l-4 border ${tierColors[idx]}`}>
+                      <div key={tier.name} className={`p-4 rounded-lg border-l-4 border ${tierColors[idx % tierColors.length]}`}>
                         <div className="flex items-center gap-2 mb-2">
-                          {tierIcons[idx]}
+                          {tierIcons[idx % tierIcons.length]}
                           <span className="font-semibold text-sm">{tier.label}</span>
                         </div>
                         <p className="text-xs text-muted-foreground mb-3">{tier.description}</p>

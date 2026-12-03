@@ -17,6 +17,13 @@ import {
   GetFileUrlRequest,
   GetFileUrlResponse,
 } from "./storageContract";
+import {
+  resolveAuthoritativeRegionalContext,
+  assertAuthorizedMutationRegion,
+  evaluateDocumentReadAccess,
+  auditRegionalAccessEvent,
+  RegionalAccessError,
+} from "./regionalAuthority";
 
 export interface FilePayload {
   buffer: Buffer;
@@ -433,6 +440,7 @@ async function auditAdminOverride(
 interface VerifiedVehicle {
   ownerId: string;
   driverAuthorized: boolean;
+  country?: string | null;
 }
 
 async function verifyVehicleAuthorization(
@@ -449,6 +457,7 @@ async function verifyVehicleAuthorization(
   try {
     result = await pool.query(
       `SELECT v.owner_id,
+              v.country,
               EXISTS (
                 SELECT 1 FROM public.rentals r
                  WHERE r.vehicle_id = v.id AND r.driver_id = $2
@@ -471,11 +480,12 @@ async function verifyVehicleAuthorization(
   const vehicle = result.rows[0];
   if (!vehicle) throw uploadError("Vehicle not found or not authorized", 403);
   const ownerId = String(vehicle.owner_id || "");
+  const vehicleCountry = vehicle.country ? String(vehicle.country) : null;
   const isOwner = ownerId === auth.userId;
   const isDriver = Boolean(vehicle.driver_authorized);
   if (hasExplicitAdminRole(auth)) {
     await auditAdminUpload(pool, auth, vehicleId, purpose);
-    return { ownerId, driverAuthorized: isDriver };
+    return { ownerId, driverAuthorized: isDriver, country: vehicleCountry };
   }
   const driverEvidence =
     purpose === "inspection_image" ||
@@ -484,7 +494,7 @@ async function verifyVehicleAuthorization(
   if (!isOwner && !(driverEvidence && isDriver)) {
     throw uploadError("Not authorized for this vehicle", 403);
   }
-  return { ownerId, driverAuthorized: isDriver };
+  return { ownerId, driverAuthorized: isDriver, country: vehicleCountry };
 }
 
 function parseDate(value: string | undefined, field: string, defaultToToday = false): string {
@@ -533,6 +543,22 @@ export async function handleFileUpload(
   const validated = validateFile(file, purpose);
   const admin = supabaseBackendService.getAdminClient();
   const pool = getDbPool();
+  const regionalCtx = await resolveAuthoritativeRegionalContext(pool, auth);
+  if (metadata?.region) {
+    try {
+      assertAuthorizedMutationRegion(regionalCtx, metadata.region, null);
+    } catch (err) {
+      await auditRegionalAccessEvent(pool, regionalCtx, {
+        action: "cross_region_mutation_denied",
+        resourceType: purpose,
+        attemptedRegion: metadata.region,
+      });
+      if (err instanceof RegionalAccessError) {
+        throw uploadError(err.message, err.statusCode);
+      }
+      throw err;
+    }
+  }
   const nowKey = `${Date.now()}_${crypto.randomUUID()}`;
   const vehicleId = String(metadata.vehicleId || "").trim() || undefined;
   let verifiedVehicle: VerifiedVehicle | undefined;
@@ -621,6 +647,23 @@ export async function handleFileUpload(
       filePath = `${auth.userId}/${vehicleId}/damage/${findingId ? `finding_${findingId}` : "damage"}_${nowKey}${validated.extension}`;
     }
 
+  }
+
+  if (verifiedVehicle?.country && !regionalCtx.isMultiRegionAdmin) {
+    try {
+      assertAuthorizedMutationRegion(regionalCtx, metadata?.region ?? null, verifiedVehicle.country);
+    } catch (err) {
+      await auditRegionalAccessEvent(pool, regionalCtx, {
+        action: "cross_region_mutation_denied",
+        resourceType: purpose,
+        resourceId: vehicleId || null,
+        resourceRegion: verifiedVehicle.country,
+      });
+      if (err instanceof RegionalAccessError) {
+        throw uploadError(err.message, err.statusCode);
+      }
+      throw err;
+    }
   }
 
   if (purpose !== "vehicle_photo") {
@@ -1011,12 +1054,33 @@ export async function handleDeleteFile(
   }
 
   const pool = getDbPool();
+  const regionalCtx = await resolveAuthoritativeRegionalContext(pool, auth);
+  if (params.region) {
+    try {
+      assertAuthorizedMutationRegion(regionalCtx, params.region, null);
+    } catch (err) {
+      await auditRegionalAccessEvent(pool, regionalCtx, {
+        action: "cross_region_mutation_denied",
+        resourceType: purpose,
+        resourceId: params.documentId || params.vehicleId || null,
+        attemptedRegion: params.region,
+      });
+      if (err instanceof RegionalAccessError) {
+        throw uploadError(err.message, err.statusCode);
+      }
+      throw err;
+    }
+  }
 
   if (purpose === "user_document") {
     if (!params.documentId) throw uploadError("documentId is required", 400);
     const docRes = await pool.query(
-      `SELECT id, user_id, file_path, status, deleted_at
-         FROM public.user_documents WHERE id = $1 LIMIT 1`,
+      `SELECT ud.id, ud.user_id, ud.file_path, ud.status, ud.deleted_at,
+              COALESCE(v.country, p.preferred_country) AS resolved_region
+         FROM public.user_documents ud
+         LEFT JOIN public.vehicles v ON v.id = ud.vehicle_id
+         LEFT JOIN public.profiles p ON p.user_id = ud.user_id
+        WHERE ud.id = $1 LIMIT 1`,
       [params.documentId],
     );
     if (!docRes.rows[0] || docRes.rows[0].deleted_at) {
@@ -1024,6 +1088,22 @@ export async function handleDeleteFile(
     }
     const doc = docRes.rows[0];
     const isAdmin = hasExplicitAdminRole(auth);
+    if (!isAdmin && doc.resolved_region) {
+      try {
+        assertAuthorizedMutationRegion(regionalCtx, params.region ?? null, String(doc.resolved_region));
+      } catch (err) {
+        await auditRegionalAccessEvent(pool, regionalCtx, {
+          action: "cross_region_mutation_denied",
+          resourceType: "user_documents",
+          resourceId: String(doc.id),
+          resourceRegion: String(doc.resolved_region),
+        });
+        if (err instanceof RegionalAccessError) {
+          throw uploadError(err.message, err.statusCode);
+        }
+        throw err;
+      }
+    }
     if (String(doc.user_id) !== auth.userId && !isAdmin) {
       throw uploadError("Not authorized to delete this document", 403);
     }
@@ -1197,19 +1277,44 @@ export async function handleGetFileUrl(
   }
 
   const pool = getDbPool();
+  const regionalCtx = await resolveAuthoritativeRegionalContext(pool, auth);
   let targetPath = params.filePath;
 
   if (params.documentId) {
     if (purpose !== "user_document") throw uploadError("documentId is only valid for user documents");
     const docRes = await pool.query(
-      `SELECT id, user_id, file_path, deleted_at, lifecycle_state, scan_status, retention_until
-         FROM public.user_documents WHERE id = $1 LIMIT 1`,
+      `SELECT ud.id, ud.user_id, ud.file_path, ud.deleted_at, ud.lifecycle_state,
+              ud.scan_status, ud.retention_until,
+              COALESCE(v.country, p.preferred_country) AS resolved_region
+         FROM public.user_documents ud
+         LEFT JOIN public.vehicles v ON v.id = ud.vehicle_id
+         LEFT JOIN public.profiles p ON p.user_id = ud.user_id
+        WHERE ud.id = $1 LIMIT 1`,
       [params.documentId],
     );
     if (!docRes.rows[0] || docRes.rows[0].deleted_at) throw uploadError("Document not found", 404);
     const doc = docRes.rows[0];
+    const regionalDecision = evaluateDocumentReadAccess(
+      regionalCtx,
+      {
+        id: String(doc.id),
+        user_id: String(doc.user_id),
+        region: doc.resolved_region ? String(doc.resolved_region) : null,
+        document_scope: doc.resolved_region ? "region_specific" : "unclassified",
+      },
+      { allowGlobal: false, requireTenantOwnership: true },
+    );
+    if (!regionalDecision.allowed) {
+      await auditRegionalAccessEvent(pool, regionalCtx, {
+        action: "cross_region_access_denied",
+        resourceType: "user_documents",
+        resourceId: String(doc.id),
+        resourceRegion: doc.resolved_region ? String(doc.resolved_region) : null,
+      });
+      throw uploadError("Document not found", 404);
+    }
     if (String(doc.user_id) !== auth.userId && !hasExplicitAdminRole(auth)) {
-      throw uploadError("Not authorized to access this document", 403);
+      throw uploadError("Document not found", 404);
     }
     if (
       doc.scan_status !== "clean" ||

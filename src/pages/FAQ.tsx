@@ -7,6 +7,10 @@ import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
 import { useRegion } from "@/contexts/RegionContext";
 import { useFAQ } from "@/hooks/useFAQ";
+import {
+  getRegionDisplayLabel,
+  normalizeRegionAgainstAllowList,
+} from "@/lib/regional-document-isolation";
 import { useState, useMemo } from "react";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -20,9 +24,10 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Skeleton } from "@/components/ui/skeleton";
 
 const FAQ = () => {
-  const { country } = useRegion();
-  const regionFilter = country === 'USA' ? 'USA' : country === 'Nigeria' ? 'Nigeria' : country;
-  const { categories, items, loading } = useFAQ(regionFilter);
+  const { country, availableRegions } = useRegion();
+  const regionFilter = normalizeRegionAgainstAllowList(country, availableRegions) ?? "";
+  const regionLabel = getRegionDisplayLabel(regionFilter, availableRegions);
+  const { categories, items, loading } = useFAQ(regionFilter || undefined);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
 
@@ -95,7 +100,7 @@ const FAQ = () => {
 
       addLines("Rentmaikar — Frequently Asked Questions", 18, "bold", 4);
       addLines(
-        `Region: ${regionFilter === "USA" ? "United States" : "Nigeria"} · Generated ${new Date().toLocaleDateString()}`,
+        `Region: ${regionLabel || regionFilter} · Generated ${new Date().toLocaleDateString()}`,
         10,
         "normal",
         14,
@@ -168,7 +173,7 @@ const FAQ = () => {
           <div className="flex items-center justify-center gap-2 mt-4">
             <Globe className="h-4 w-4 text-muted-foreground" />
             <span className="text-sm text-muted-foreground">
-              Showing content for {regionFilter === 'USA' ? 'United States' : 'Nigeria'}
+              {regionLabel ? `Showing content for ${regionLabel}` : "Operating region not verified"}
             </span>
           </div>
 

@@ -135,33 +135,8 @@ export const OwnerWithdrawalPanel = () => {
       setAccounts(list);
       setAccountId((prev) => prev || list.find((a) => a.currency === currency)?.id || list[0]?.id || "");
       setPayouts((data?.payouts ?? []) as Payout[]);
-    } catch {
-      // Graceful fallback to direct queries if bridge is offline
-      const [bal, accs, hist, prof] = await Promise.all([
-        supabase.rpc("get_owner_available_balance", { _owner_id: targetId, _currency: currency }),
-        supabase
-          .from("owner_payout_accounts")
-          .select("id,provider,currency,bank_name,account_number,account_name,paypal_email,recipient_code,is_default")
-          .eq("owner_id", targetId)
-          .order("is_default", { ascending: false }),
-        supabase
-          .from("owner_payouts")
-          .select("id,amount,currency,status,provider,transfer_reference,failure_reason,created_at,processed_at")
-          .eq("owner_id", targetId)
-          .order("created_at", { ascending: false })
-          .limit(25),
-        supabase
-          .from("profiles")
-          .select("phone_verified")
-          .eq("user_id", targetId)
-          .maybeSingle(),
-      ]);
-      setBalance(Number(bal.data ?? 0));
-      const list = (accs.data ?? []) as PayoutAccount[];
-      setAccounts(list);
-      setAccountId((prev) => prev || list.find((a) => a.currency === currency)?.id || list[0]?.id || "");
-      setPayouts((hist.data ?? []) as Payout[]);
-      setPhoneVerified(!!prof.data?.phone_verified);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not load withdrawal data from the financial gateway.");
     } finally {
       setLoading(false);
     }
@@ -192,15 +167,16 @@ export const OwnerWithdrawalPanel = () => {
         if ((data as { error?: string })?.error) throw new Error((data as { error: string }).error);
       } else {
         if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(paypalEmail)) throw new Error("Enter a valid PayPal email");
-        const { error } = await supabase.from("owner_payout_accounts").insert({
-          owner_id: targetId,
-          provider: "paypal",
-          currency: "USD",
-          country_code: "US",
-          paypal_email: paypalEmail,
-          is_default: accounts.length === 0,
+        const { data, error } = await supabase.functions.invoke("manage-payout-accounts", {
+          body: {
+            action: "create_paypal",
+            paypal_email: paypalEmail.trim(),
+            country_code: "US",
+            make_default: accounts.length === 0,
+          },
         });
-        if (error) throw error;
+        if (error) throw new Error(await readEdgeError(error, "Could not save payout account"));
+        if ((data as { error?: string })?.error) throw new Error((data as { error: string }).error);
       }
       toast.success("Payout account saved");
       setBankCode("");

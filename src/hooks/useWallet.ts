@@ -38,11 +38,16 @@ export function useWalletSummary(currency?: "USD" | "NGN" | (string & {})) {
     enabled: Boolean(user?.id),
     staleTime: 30_000,
     queryFn: async (): Promise<WalletAccountSummary[]> => {
-      const { data, error } = await supabase.rpc("get_my_wallet_summary", {
-        _currency: currency ?? null,
+      const { data, error } = await supabase.functions.invoke("wallet-summary", {
+        body: { currency: currency ?? null },
       });
       if (error) throw error;
-      const rows = (data ?? []) as unknown as WalletAccountSummary[];
+      const rawAccounts = Array.isArray((data as any)?.accounts)
+        ? (data as any).accounts
+        : Array.isArray(data)
+        ? data
+        : [];
+      const rows = rawAccounts as unknown as WalletAccountSummary[];
       return rows.map((r) => ({
         ...r,
         available_balance: Number(r.available_balance),

@@ -95,12 +95,15 @@ export default function AdminDisputesPage() {
   const { data, isLoading, refetch, isFetching } = useQuery({
     queryKey: ["admin-disputes", statusFilter],
     queryFn: async () => {
-      const { data, error } = await supabase.rpc("admin_list_disputes", {
-        _status: statusFilter === "all" ? null : statusFilter,
-        _limit: 200,
+      const { data, error } = await supabase.functions.invoke("admin-financials", {
+        body: {
+          action: "list_disputes",
+          status: statusFilter === "all" ? null : statusFilter,
+          limit: 200,
+        },
       });
       if (error) throw error;
-      return (data ?? []) as unknown as DisputeRow[];
+      return (((data as any)?.disputes ?? []) as unknown) as DisputeRow[];
     },
   });
 
@@ -109,11 +112,14 @@ export default function AdminDisputesPage() {
   const resolveMutation = useMutation({
     mutationFn: async () => {
       if (!active) return null;
-      const { data, error } = await supabase.rpc("admin_resolve_dispute", {
-        _dispute_id: active.id,
-        _resolution: resolution,
-        _notes: notes.trim() || null,
-        _override_state: resolution === "override" ? overrideState : null,
+      const { data, error } = await supabase.functions.invoke("admin-financials", {
+        body: {
+          action: "resolve_dispute",
+          dispute_id: active.id,
+          resolution,
+          notes: notes.trim() || null,
+          override_state: resolution === "override" ? overrideState : null,
+        },
       });
       if (error) throw error;
       return data as unknown as { ok: boolean; error?: string; status?: string };

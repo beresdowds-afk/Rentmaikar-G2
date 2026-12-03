@@ -235,10 +235,14 @@ export default function OwnerDashboard() {
       const { data, error } = await supabase.functions.invoke(fnName, {
         body: {
           amount,
+          currency,
           payoutAccountId: account.id,
           authorizationId,
           note: 'RentMaikar owner withdrawal',
           reason: 'RentMaikar owner withdrawal',
+        },
+        headers: {
+          'x-idempotency-key': `owner-withdrawal:${authorizationId}`,
         },
       });
 

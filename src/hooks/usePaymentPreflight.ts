@@ -60,13 +60,15 @@ export function usePaymentPreflight({
     setLoading(true);
     setError(null);
     try {
-      const { data, error: rpcError } = await supabase.rpc("run_payment_preflight", {
-        _operation: operation,
-        _context: {
-          ...(context ?? {}),
-          amount: amount ?? null,
-          currency,
-        } as never,
+      const { data, error: rpcError } = await supabase.functions.invoke("payment-preflight", {
+        body: {
+          operation,
+          context: {
+            ...(context ?? {}),
+            amount: amount ?? null,
+            currency,
+          },
+        },
       });
       if (rpcError) throw rpcError;
       const parsed = data as unknown as PreflightResult;

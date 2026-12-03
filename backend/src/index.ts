@@ -12,6 +12,7 @@ import { webhooksRouter } from "./routes/webhooks";
 import { portalApiRouter } from "./routes/portal";
 import { bridgeRouter } from "./routes/bridge";
 import { marketingRouter } from "./routes/marketing";
+import { regionalDocumentsRouter } from "./routes/regionalDocuments";
 import { renderPortalHtml } from "./portal/portalHtml";
 import { bridgeManager } from "./services/bridgeManager";
 import { rateLimit } from "./services/requestGuards";
@@ -138,6 +139,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     path.startsWith("/api/cpaas") ||
     path.startsWith("/api/webhooks") ||
     path.startsWith("/api/marketing") ||
+    path.startsWith("/api/regional-documents") ||
     path === "/api/health" ||
     path === "/api/health/diagnostics" ||
     path === "/api/domains" ||
@@ -399,6 +401,7 @@ app.use("/api/health", healthRouter);
 app.use("/api/cpaas", cpaasRouter);
 app.use(["/api/functions", "/functions", "/functions/v1"], functionsRouter);
 app.use("/api/marketing", marketingRouter);
+app.use("/api/regional-documents", regionalDocumentsRouter);
 
 // Bridge endpoints for Call, Listen (SSE), Respond, Polling, Telemetry, and Handshake
 app.use("/api/bridge", bridgeRouter);

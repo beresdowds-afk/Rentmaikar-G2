@@ -232,11 +232,20 @@ class MQTTVehicleTracker {
           this.isConnected = true;
           this.reconnectAttempts = 0;
           
+          const resolveTopicQoS = (topic: string) => {
+            if (topic.endsWith('/telemetry/gps')) return TELEMETRY_SCHEDULES.GPS.qos;
+            if (topic.endsWith('/telemetry/engine')) return TELEMETRY_SCHEDULES.ENGINE.qos;
+            if (topic.endsWith('/telemetry/diagnostics')) return TELEMETRY_SCHEDULES.DIAGNOSTICS.qos;
+            if (topic.endsWith('/telemetry/batch')) return TELEMETRY_SCHEDULES.BATCH.qos;
+            if (topic.endsWith('/status')) return lwt.qos;
+            return 1 as const;
+          };
+
           // ── Subscribe using EMQX shared subscriptions for load balancing ──
           if (this.useSharedSubscriptions) {
             // Fleet monitor shared group — distributes telemetry across dashboard clients
             EMQX_SHARED_SUBSCRIPTIONS.FLEET_MONITOR.topics.forEach(topic => {
-              this.client?.subscribe(topic, { qos: 1 }, (err) => {
+              this.client?.subscribe(topic, { qos: resolveTopicQoS(topic) }, (err) => {
                 if (err) console.error(`[MQTT/EMQX] Shared sub error for ${topic}:`, err);
                 else console.log(`[MQTT/EMQX] Shared subscription: ${topic}`);
               });
@@ -244,7 +253,7 @@ class MQTTVehicleTracker {
 
             // Accident responder shared group
             EMQX_SHARED_SUBSCRIPTIONS.ACCIDENT_RESPONDER.topics.forEach(topic => {
-              this.client?.subscribe(topic, { qos: 1 }, (err) => {
+              this.client?.subscribe(topic, { qos: TELEMETRY_SCHEDULES.ACCIDENT.qos }, (err) => {
                 if (err) console.error(`[MQTT/EMQX] Shared sub error for ${topic}:`, err);
               });
             });
@@ -266,23 +275,23 @@ class MQTTVehicleTracker {
               'rentmaikar/vehicles/+/telemetry/batch',
             ];
             telemetryTopics.forEach(topic => {
-              this.client?.subscribe(topic, (err) => {
+              this.client?.subscribe(topic, { qos: resolveTopicQoS(topic) }, (err) => {
                 if (err) console.error(`[MQTT/EMQX] Subscription error for ${topic}:`, err);
               });
             });
           }
 
           // Subscribe to legacy telemetry root (backward compat)
-          this.client?.subscribe('rentmaikar/vehicles/+/telemetry', (err) => {
+          this.client?.subscribe('rentmaikar/vehicles/+/telemetry', { qos: TELEMETRY_SCHEDULES.GPS.qos }, (err) => {
             if (err) console.error('[MQTT/EMQX] Subscription error:', err);
           });
 
           // Subscribe to status and commands (if not in shared mode already)
           if (!this.useSharedSubscriptions) {
-            this.client?.subscribe('rentmaikar/vehicles/+/status', (err) => {
+            this.client?.subscribe('rentmaikar/vehicles/+/status', { qos: lwt.qos }, (err) => {
               if (err) console.error('[MQTT/EMQX] Subscription error:', err);
             });
-            this.client?.subscribe('rentmaikar/vehicles/+/commands', (err) => {
+            this.client?.subscribe('rentmaikar/vehicles/+/commands', { qos: 1 }, (err) => {
               if (err) console.error('[MQTT/EMQX] Subscription error:', err);
             });
           }
@@ -303,7 +312,7 @@ class MQTTVehicleTracker {
           ];
 
           accidentTopics.forEach(topic => {
-            this.client?.subscribe(topic, { qos: 1 }, (err) => {
+            this.client?.subscribe(topic, { qos: TELEMETRY_SCHEDULES.ACCIDENT.qos }, (err) => {
               if (err) console.error(`[MQTT/EMQX] Accident sub error for ${topic}:`, err);
             });
           });
@@ -317,7 +326,7 @@ class MQTTVehicleTracker {
           ];
 
           alertTopics.forEach(topic => {
-            this.client?.subscribe(topic, { qos: 1 }, (err) => {
+            this.client?.subscribe(topic, { qos: TELEMETRY_SCHEDULES.ACCIDENT.qos }, (err) => {
               if (err) console.error(`[MQTT/EMQX] Alert sub error for ${topic}:`, err);
             });
           });
@@ -447,6 +456,10 @@ class MQTTVehicleTracker {
   }
 
   disconnect(): void {
+    for (const timer of this.telemetryTimeouts.values()) {
+      clearTimeout(timer);
+    }
+    this.telemetryTimeouts.clear();
     if (this.client) {
       telemetryScheduler.stopAll();
       this.client.end();
@@ -535,6 +548,11 @@ class MQTTVehicleTracker {
           case 'batch': {
             // Bulk historical data — process each record sequentially
             const records = Array.isArray(data) ? data : data.records || [];
+            if (records.length > TELEMETRY_SCHEDULES.BATCH.maxRecordsPerBatch) {
+              console.warn(
+                `[MQTT] Batch telemetry for ${vehicleId} exceeded maxRecordsPerBatch (${records.length} > ${TELEMETRY_SCHEDULES.BATCH.maxRecordsPerBatch})`
+              );
+            }
             console.log(`[MQTT] Processing batch telemetry for ${vehicleId}: ${records.length} records`);
             records.forEach((record: any) => {
               if (record.lat || record.latitude) {
@@ -739,10 +757,15 @@ class MQTTVehicleTracker {
 
     targets.forEach(target => {
       const topic = `rentmaikar/accident/alerts/${target}/${vehicleId}`;
-      this.client!.publish(topic, alertPayload, { qos: 1, retain: true }, (err) => {
-        if (err) console.error(`[MQTT] Failed to publish alert to ${topic}:`, err);
-        else console.log(`[MQTT] Accident alert published to ${target} for ${vehicleId}`);
-      });
+      this.client!.publish(
+        topic,
+        alertPayload,
+        { qos: TELEMETRY_SCHEDULES.ACCIDENT.qos, retain: TELEMETRY_SCHEDULES.ACCIDENT.retainAlert },
+        (err) => {
+          if (err) console.error(`[MQTT] Failed to publish alert to ${topic}:`, err);
+          else console.log(`[MQTT] Accident alert published to ${target} for ${vehicleId}`);
+        }
+      );
     });
   }
 
@@ -936,7 +959,7 @@ class MQTTVehicleTracker {
     this.client.publish(
       `rentmaikar/vehicles/${vehicleId}/accident/raw`,
       payload,
-      { qos: 1 },
+      { qos: TELEMETRY_SCHEDULES.ACCIDENT.qos },
       (err) => { if (err) console.error('[MQTT] Failed to publish raw accident:', err); }
     );
 
@@ -952,7 +975,7 @@ class MQTTVehicleTracker {
     this.client.publish(
       `rentmaikar/vehicles/${vehicleId}/accident/raw/${subTopic}`,
       payload,
-      { qos: 1 },
+      { qos: TELEMETRY_SCHEDULES.ACCIDENT.qos },
       (err) => { if (err) console.error(`[MQTT] Failed to publish raw/${subTopic}:`, err); }
     );
   }
@@ -1306,7 +1329,7 @@ class MQTTVehicleTracker {
     });
 
     return new Promise((resolve) => {
-      this.client!.publish(topic, payload, { qos: 1 }, (error) => {
+      this.client!.publish(topic, payload, { qos: TELEMETRY_SCHEDULES.DIAGNOSTICS.qos }, (error) => {
         if (error) {
           console.error('[MQTT] Diagnostic request error:', error);
         } else {

@@ -44,37 +44,58 @@ Deno.serve(async (req) => {
     const [exporterId, targetUserId] = parts;
 
     let allowed = uid === exporterId || uid === targetUserId;
-    if (!allowed) {
-      const { data: roles } = await supa.from("user_roles")
-        .select("role").eq("user_id", uid)
-        .in("role", ["admin", "admin_assistant"] as any);
-      const roleList = (roles ?? []).map((r: any) => r.role);
-      if (roleList.includes("admin")) {
+    let isMultiRegionAdmin = false;
+    const { data: roles } = await supa.from("user_roles")
+      .select("role").eq("user_id", uid);
+    const roleList = (roles ?? []).map((r: any) => String(r.role));
+    if (roleList.includes("admin")) {
+      allowed = true;
+      isMultiRegionAdmin = true;
+    } else if (roleList.includes("admin_assistant")) {
+      const { data: assignment } = await supa
+        .from("admin_assistant_user_assignments")
+        .select("id")
+        .eq("assistant_id", uid)
+        .eq("target_user_id", targetUserId)
+        .limit(1);
+      if (assignment && assignment.length > 0) {
         allowed = true;
-      } else if (roleList.includes("admin_assistant")) {
-        // Assistants only for explicitly assigned users.
-        const { data: assignment } = await supa
-          .from("admin_assistant_user_assignments")
-          .select("id")
-          .eq("assistant_id", uid)
-          .eq("target_user_id", targetUserId)
-          .limit(1);
-        allowed = !!(assignment && assignment.length > 0);
+        isMultiRegionAdmin = true;
       }
     }
-    if (!allowed) return json(403, { error: "forbidden" });
+    if (!allowed) return json(404, { error: "export not found" });
 
-
-    // Confirm the ZIP actually exists in the audit log to avoid path guessing.
+    // Confirm the ZIP actually exists in the audit log and enforce regional alignment.
     const { data: audit } = await supa.from("document_export_audit")
-      .select("id").eq("storage_path", storage_path).limit(1);
-    if (!audit || audit.length === 0) return json(404, { error: "export not found" });
+      .select("id, region, target_user_id").eq("storage_path", storage_path).limit(1);
+    const auditRow = audit?.[0] as { id: string; region?: string | null; target_user_id?: string } | undefined;
+    if (!auditRow) return json(404, { error: "export not found" });
+
+    if (!isMultiRegionAdmin && auditRow.region) {
+      const { data: callerProfile } = await supa
+        .from("profiles")
+        .select("preferred_country")
+        .eq("user_id", uid)
+        .maybeSingle();
+      const callerRegion = String((callerProfile as any)?.preferred_country || "").trim().toLowerCase();
+      const exportRegion = String(auditRow.region || "").trim().toLowerCase();
+      if (!callerRegion || callerRegion !== exportRegion) {
+        return json(404, { error: "export not found" });
+      }
+    }
 
     const { data, error } = await supa.storage
       .from("document-exports").createSignedUrl(storage_path, 3600);
     if (error) return json(500, { error: error.message });
 
-    return json(200, { download_url: data?.signedUrl, expires_in: 3600 });
+    return new Response(JSON.stringify({ download_url: data?.signedUrl, expires_in: 3600 }), {
+      status: 200,
+      headers: {
+        ...corsHeaders,
+        "Content-Type": "application/json",
+        "Cache-Control": "private, no-store, max-age=0",
+      },
+    });
   } catch (e) {
     return json(500, { error: String(e) });
   }
