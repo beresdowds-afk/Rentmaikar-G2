@@ -15,6 +15,8 @@ import {
   handleGetRecordingUrl,
   handleInitiateVoipCall,
   handleEndVoipCall,
+  handleReconcileAbandonedCalls,
+  handleRemediateStaleCall,
   handleGetVoipCallStatus,
   handleVoiceTwimlConfig,
   handleIncomingCallForward,
@@ -1566,8 +1568,18 @@ functionsRouter.all(
       }
 
       case "end-voip-call": {
-        const result = await handleEndVoipCall(body, clientAuth);
-        return res.status(200).json(result);
+        const result = await handleEndVoipCall(body, clientAuth, gatedCaller);
+        return res.status(result.httpStatus || 200).json(result);
+      }
+
+      case "reconcile-abandoned-calls": {
+        const result = await handleReconcileAbandonedCalls(body, gatedCaller);
+        return res.status(200).json({ success: true, ...result });
+      }
+
+      case "remediate-voip-call": {
+        const result = await handleRemediateStaleCall(body, gatedCaller);
+        return res.status(result.httpStatus || 200).json(result);
       }
 
       case "get-voip-call-status": {

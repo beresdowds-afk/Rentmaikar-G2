@@ -16,6 +16,10 @@ import {
 } from "../_shared/voicemail-system.ts";
 import { logMessagingEvent } from "../_shared/messaging-events.ts";
 import { verifyTwilioRequestRaw } from "../_shared/twilio-signature.ts";
+import {
+  isTerminalCallStatus,
+  reconcileVoipCallMonotonic,
+} from "../_shared/call-termination-gateway-client.ts";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -193,54 +197,34 @@ const handler = async (req: Request): Promise<Response> => {
     }
 
     const mappedStatus = statusMap[callStatus] || callStatus;
+    const recordingUrl = (formData.get('RecordingUrl') as string) || null;
+    const parsedDuration = duration ? parseInt(duration, 10) : null;
 
-    // Update call record
-    const updateData: Record<string, any> = {
-      status: mappedStatus,
-    };
+    // Monotonic reconciliation: terminal states never regress and ended_at is never cleared.
+    const recon = await reconcileVoipCallMonotonic(supabase, {
+      callSid,
+      nextStatus: mappedStatus,
+      durationSeconds: Number.isFinite(parsedDuration as number) ? parsedDuration : null,
+      recordingUrl,
+    });
 
-    if (callStatus === 'completed' || callStatus === 'failed' || callStatus === 'busy' || callStatus === 'no-answer' || callStatus === 'canceled') {
-      updateData.ended_at = new Date().toISOString();
-      if (duration) {
-        updateData.duration_seconds = parseInt(duration, 10);
-      }
-    }
-
-    if (callStatus === 'in-progress') {
-      // Get recording URL if available
-      const recordingUrl = formData.get('RecordingUrl') as string;
-      if (recordingUrl) {
-        updateData.recording_url = recordingUrl;
-      }
-    }
-
-    // Find and update call by SID
-    const { error: updateError } = await supabase
-      .from('voip_calls')
-      .update(updateData)
-      .eq('call_sid', callSid);
-
-    if (updateError) {
-      console.error('Error updating call:', updateError);
-    }
-
-    // Update participant status
-    if (to) {
-      const participantStatus = callStatus === 'in-progress' ? 'connected' : 
-                                callStatus === 'completed' ? 'disconnected' :
-                                callStatus === 'ringing' ? 'ringing' : 'failed';
+    // Update participant status only when transition was applied (never resurrect terminal participants).
+    if (to && recon.updated) {
+      const effective = recon.effectiveStatus || mappedStatus;
+      const participantStatus = effective === 'in-progress' ? 'connected' : 
+                                effective === 'ringing' ? 'ringing' :
+                                effective === 'failed' ? 'failed' : 'disconnected';
 
       const participantUpdate: Record<string, any> = {
         status: participantStatus,
       };
 
-      if (callStatus === 'in-progress') {
+      if (effective === 'in-progress') {
         participantUpdate.joined_at = new Date().toISOString();
-      } else if (callStatus === 'completed' || callStatus === 'failed') {
+      } else if (isTerminalCallStatus(effective)) {
         participantUpdate.left_at = new Date().toISOString();
       }
 
-      // Find call by SID first
       const { data: callData } = await supabase
         .from('voip_calls')
         .select('id')
@@ -252,7 +236,8 @@ const handler = async (req: Request): Promise<Response> => {
           .from('voip_call_participants')
           .update(participantUpdate)
           .eq('call_id', callData.id)
-          .eq('phone_number', to);
+          .eq('phone_number', to)
+          .not('status', 'in', '(disconnected,failed)');
       }
     }
 

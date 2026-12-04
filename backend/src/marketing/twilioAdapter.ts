@@ -5,6 +5,10 @@
  */
 
 import { ProviderStatusInfo, InitiateCallParams } from './types';
+import { callTerminationGateway, type TerminateCallResponse } from '../services/callTerminationGateway';
+import { callLifecycleReconciler } from '../services/callLifecycleReconciler';
+import { isSyntheticOrTestSessionId, isValidTwilioCallSid } from '../services/callTerminationAdapters';
+import { getDbPool } from '../services/dbPool';
 
 const TWILIO_BASE = 'https://api.twilio.com/2010-04-01';
 
@@ -167,6 +171,37 @@ export class TwilioAdapter {
         };
       }
 
+      // Register marketing call in voip_calls so CallTerminationGateway has authoritative provenance.
+      const pool = getDbPool();
+      if (pool && data?.sid) {
+        const region = to.startsWith('+234') ? 'Nigeria' : 'USA';
+        pool
+          .query(
+            `INSERT INTO public.voip_calls (
+               call_sid, call_type, direction, status, region, started_at, created_at, updated_at
+             ) VALUES ($1, 'individual', 'outbound', 'ringing', $2, NOW(), NOW(), NOW())
+             ON CONFLICT (call_sid) DO UPDATE SET updated_at = NOW()
+             RETURNING id`,
+            [data.sid, region],
+          )
+          .then((ins) => {
+            const id = ins.rows?.[0]?.id;
+            if (!id) return;
+            return pool
+              .query(
+                `UPDATE public.voip_calls
+                    SET provider = 'twilio',
+                        call_channel = 'automated',
+                        initiation_mechanism = 'marketing_outbound',
+                        originating_service = 'marketing.TwilioAdapter'
+                  WHERE id = $1`,
+                [id],
+              )
+              .catch(() => {});
+          })
+          .catch(() => {});
+      }
+
       return {
         ok: true,
         callSid: data.sid,
@@ -182,9 +217,32 @@ export class TwilioAdapter {
   }
 
   /**
+   * Mandatory central termination delegate for marketing voice calls.
+   * All marketing call terminations MUST route through CallTerminationGateway.
+   */
+  async terminateCall(
+    target: { callId?: string; callSid?: string },
+    reason = 'marketing_campaign_stop',
+  ): Promise<TerminateCallResponse> {
+    return callTerminationGateway.terminateCall({
+      callId: target.callId ?? null,
+      callSid: target.callSid ?? null,
+      reason,
+      requester: {
+        type: 'system',
+        userId: null,
+        isAdmin: true,
+      },
+    });
+  }
+
+  /**
    * Check status of a specific call
    */
   async getCallStatus(callSid: string): Promise<{ ok: boolean; status?: string; duration?: string; error?: string }> {
+    if (isSyntheticOrTestSessionId(callSid) || !isValidTwilioCallSid(callSid)) {
+      return { ok: false, error: 'Refused to query Twilio for non-Twilio or synthetic Call SID' };
+    }
     if (!this.isConnected()) {
       return { ok: false, error: 'TWILIO NOT CONNECTED: Missing credentials' };
     }
@@ -271,6 +329,22 @@ export class TwilioAdapter {
       const callStatus = body.CallStatus || body.call_status;
       const duration = body.CallDuration || body.duration;
       const recordingUrl = body.RecordingUrl || body.recording_url;
+
+      if (callSid && callStatus) {
+        const durationSec = duration !== undefined && duration !== null && duration !== ''
+          ? parseInt(String(duration), 10)
+          : null;
+        await callLifecycleReconciler
+          .reconcile({
+            callSid: String(callSid),
+            nextStatus: String(callStatus),
+            source: 'twilio_status_callback',
+            durationSeconds: Number.isFinite(durationSec as number) ? durationSec : null,
+            recordingUrl: recordingUrl ? String(recordingUrl) : null,
+            metadata: { source_adapter: 'marketing.TwilioAdapter' },
+          })
+          .catch(() => {});
+      }
 
       return {
         handled: true,

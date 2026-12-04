@@ -199,20 +199,24 @@ export function useTelephonyControl() {
           terminated = await telephonyController.endActiveCall();
         }
 
-        // Hang up local WebRTC browser audio session if active
+        // Hang up local WebRTC browser audio session if active; never equate local
+        // disconnect with confirmed termination unless CallTerminationGateway confirms.
         if (softphone.status === "on-call" || softphone.status === "connecting") {
-          await softphone.hangUp();
-          terminated = true;
+          const softphoneConfirmed = await softphone.hangUp();
+          if (!terminated && softphoneConfirmed) {
+            terminated = true;
+          }
         }
 
-        setActiveEngine(null);
+        if (terminated) {
+          setActiveEngine(null);
+        }
         return terminated;
       } catch (err: any) {
         console.error("[Telephony Control] Error terminating call:", err);
         if (softphone.status === "on-call" || softphone.status === "connecting") {
           await softphone.hangUp();
         }
-        setActiveEngine(null);
         return false;
       }
     },

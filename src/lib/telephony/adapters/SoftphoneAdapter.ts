@@ -6,6 +6,7 @@ import {
   CallSessionStatus,
 } from "@/types/telephony";
 import { backendBridge } from "@/lib/backend-bridge";
+import { requestCallTermination } from "@/lib/telephony/callTerminationClient";
 
 export interface SoftphoneDeviceBridge {
   connect(params: { to: string; customParams?: Record<string, string> }): Promise<any>;
@@ -185,26 +186,18 @@ export class SoftphoneAdapter implements ITelephonyAdapter {
       session?.twilio_call_sid;
 
     try {
-      // Backend/provider termination MUST happen first.
-      const response =
-        await backendBridge.invokeEdgeFunction<{
-          success: boolean;
-          message?: string;
-          error?: string;
-        }>("end-voip-call", {
-          callId: sessionId,
-          callSid: targetSid,
-        });
+      // Authoritative CallTerminationGateway termination MUST happen first.
+      const gatewayRes = await requestCallTermination({
+        callId: sessionId,
+        callSid: targetSid,
+        reason: "softphone_adapter_hangup",
+        source: "SoftphoneAdapter.endCall",
+      });
 
-      if (
-        response.error ||
-        !response.data?.success
-      ) {
+      if (!gatewayRes.terminated) {
         console.warn(
-          "[SoftphoneAdapter] Backend did not confirm call termination:",
-          response.error?.message ||
-            response.data?.error ||
-            response.data?.message
+          "[SoftphoneAdapter] CallTerminationGateway did not confirm call termination:",
+          gatewayRes.error || gatewayRes.message
         );
 
         return false;
@@ -224,7 +217,7 @@ export class SoftphoneAdapter implements ITelephonyAdapter {
       }
 
       if (session) {
-        session.status = "completed";
+        session.status = (gatewayRes.status as CallSessionStatus) || "completed";
         session.ended_at =
           new Date().toISOString();
 

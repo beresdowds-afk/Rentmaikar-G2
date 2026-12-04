@@ -163,10 +163,18 @@ webhooksRouter.post("/sent/status", (req: Request, res: Response) =>
 
 /**
  * POST /api/webhooks/twilio-webhook 
- * Twilio status callback webhook
+ * Twilio status callback webhook — funnels call lifecycle events through central CallLifecycleReconciler
  */
-webhooksRouter.post("/twilio-webhook", (req: Request, res: Response) => {
-  console.log("[Webhook][Twilio] Callback:", req.body);
+webhooksRouter.post("/twilio-webhook", async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    if (body.CallSid || body.callSid) {
+      const { handleVoipStatusCallback } = await import("../services/voipService");
+      await handleVoipStatusCallback(body);
+    }
+  } catch (err: any) {
+    console.warn("[Webhook][Twilio] Lifecycle reconciliation warning:", err?.message || err);
+  }
   return res.status(200).send("<Response></Response>");
 });
 

@@ -6,6 +6,7 @@ import {
   CallSessionStatus,
 } from "@/types/telephony";
 import { backendBridge } from "@/lib/backend-bridge";
+import { requestCallTermination } from "@/lib/telephony/callTerminationClient";
 
 /**
  * TwiMLAdapter
@@ -137,27 +138,23 @@ export class TwiMLAdapter implements ITelephonyAdapter {
     const targetSid = twilioCallSid || session?.twilio_call_sid;
 
     try {
-      const res = await backendBridge.invokeEdgeFunction<{
-        success: boolean;
-        message?: string;
-        error?: string;
-      }>("end-voip-call", {
+      const gatewayRes = await requestCallTermination({
         callId: sessionId,
         callSid: targetSid,
+        reason: "twiml_adapter_hangup",
+        source: "TwiMLAdapter.endCall",
       });
 
-      const success = res.data?.success === true;
-
-      if (!success) {
+      if (!gatewayRes.terminated) {
         console.warn(
-          "[TwiMLAdapter] Backend did not confirm call termination:",
-          res.error?.message || res.data?.error || res.data?.message
+          "[TwiMLAdapter] CallTerminationGateway did not confirm call termination:",
+          gatewayRes.error || gatewayRes.message
         );
         return false;
       }
 
       if (session) {
-        session.status = "completed";
+        session.status = (gatewayRes.status as CallSessionStatus) || "completed";
         session.ended_at = new Date().toISOString();
         if (session.started_at) {
           session.duration_seconds = Math.round(

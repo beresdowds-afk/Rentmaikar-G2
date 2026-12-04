@@ -41,7 +41,9 @@ export const HubActiveCallHUD: React.FC<HubActiveCallHUDProps> = ({ call, onEndC
     setIsEnding(true);
     try {
       await onEndCall(call.id);
-      await voice.hangUp();
+      if (voice.status === 'on-call' || voice.status === 'connecting') {
+        await voice.hangUp();
+      }
     } finally {
       setIsEnding(false);
     }

@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { verifyTwilioRequest } from "../_shared/twilio-signature.ts";
+import { reconcileVoipCallMonotonic } from "../_shared/call-termination-gateway-client.ts";
 
 // This endpoint handles Twilio <Gather> callbacks from payment default IVR calls.
 // When a driver presses a key during the automated call, Twilio POSTs to this URL.
@@ -41,14 +42,12 @@ const handler = async (req: Request): Promise<Response> => {
 
     console.log(`[PaymentDefaultIVR] Digits: ${digits}, DefaultId: ${defaultId}, Stage: ${stage}, CallSid: ${callSid}`);
 
-    // Log the IVR interaction
-    if (defaultId) {
-      await supabase
-        .from('voip_calls')
-        .update({ 
-          status: 'in-progress',
-        })
-        .eq('call_sid', callSid);
+    // Monotonic lifecycle update: never resurrect an already-terminal call
+    if (defaultId && callSid) {
+      await reconcileVoipCallMonotonic(supabase, {
+        callSid,
+        nextStatus: 'in-progress',
+      });
     }
 
     if (digits === '1') {
@@ -101,12 +100,11 @@ const handler = async (req: Request): Promise<Response> => {
           .eq('id', defaultId)
           .single();
 
-        if (paymentDefault) {
-          // Create a voice call request for admin follow-up
-          await supabase
-            .from('voip_calls')
-            .update({ status: 'in-progress' })
-            .eq('call_sid', callSid);
+        if (paymentDefault && callSid) {
+          await reconcileVoipCallMonotonic(supabase, {
+            callSid,
+            nextStatus: 'in-progress',
+          });
         }
       }
 

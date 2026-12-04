@@ -633,19 +633,28 @@ export async function initiateVoipCall(input: InitiateCallInput): Promise<{
     }
   }
 
-  // Log to Supabase voip_calls if table exists
+  // Log to Supabase voip_calls with explicit provenance so CallTerminationGateway
+  // can route real Twilio legs vs sandbox CA_sim_* test sessions safely.
+  const firstSid = callResults.find((r) => r.success && r.callSid)?.callSid || null;
+  const isSimulated = !accountSid || Boolean(firstSid && firstSid.startsWith("CA_sim_"));
   try {
     const supabase = getSupabase();
     await supabase.from("voip_calls").insert({
       id: callId,
+      call_sid: firstSid,
       call_type: input.callType || "individual",
       region: input.region || "USA",
-      status: "in-progress",
+      status: isSimulated ? "ringing" : "ringing",
       started_at: new Date().toISOString(),
       caller_role: input.callerRole || "admin",
       receiver_role: input.receiverRole || null,
       receiver_id: input.receiverId || null,
-    });
+      provider: isSimulated ? "simulated" : "twilio",
+      call_channel: isSimulated ? "test_session" : isConference ? "conference" : "pstn",
+      initiation_mechanism: isSimulated ? "simulated_test" : "legacy_server_outbound",
+      originating_service: "src/server/communicationServices.initiateVoipCall",
+      is_test_session: isSimulated,
+    } as any);
   } catch {
     // Non-blocking database write
   }

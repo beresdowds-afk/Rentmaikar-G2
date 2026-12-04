@@ -1,5 +1,9 @@
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import {
+  isSyntheticTestSid,
+  reconcileVoipCallMonotonic,
+} from "../_shared/call-termination-gateway-client.ts";
 import { verifyTwilioVoiceCallback } from "../_shared/twilio-callback-auth.ts";
 import {
   buildCallForwardTwiml,
@@ -59,6 +63,14 @@ if (!region) {
     `[incoming-call-forward] Could not resolve canonical region for inbound line ${to}`,
   );
 
+  if (callSid) {
+    await reconcileVoipCallMonotonic(supabase, {
+      callSid,
+      nextStatus: "failed",
+      terminationReason: "inbound_region_unresolvable",
+    }).catch(() => {});
+  }
+
   return xml(
     `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
@@ -79,6 +91,13 @@ if (!region) {
     if (stage === "agents") {
       const dialStatus = (form.get("DialCallStatus")?.toString() || "").toLowerCase();
       if (dialStatus === "completed" || dialStatus === "answered") {
+        if (callSid) {
+          await reconcileVoipCallMonotonic(supabase, {
+            callSid,
+            nextStatus: "completed",
+            terminationReason: "inbound_agent_leg_completed",
+          }).catch(() => {});
+        }
         return xml(`<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>`);
       }
       // Nobody in-app answered: fall back to the regional forwarding number
@@ -88,8 +107,9 @@ if (!region) {
 
 
     // Register the real Twilio inbound leg so it appears in the admin Call
-    // Queue (direction=inbound, status=ringing) instead of a simulated entry.
+    // Queue (direction=inbound, status=ringing) with explicit provenance.
     if (callSid) {
+      const isSynthetic = isSyntheticTestSid(callSid);
       const { data: existing } = await supabase
         .from("voip_calls")
         .select("id")
@@ -99,22 +119,40 @@ if (!region) {
       let callId = existing?.id as string | undefined;
 
       if (!callId) {
+        const baseInsert = {
+          call_sid: callSid,
+          call_type: "individual",
+          direction: "inbound",
+          status: "ringing",
+          region,
+          started_at: new Date().toISOString(),
+        };
         const { data: inserted, error: insertError } = await supabase
           .from("voip_calls")
           .insert({
-            call_sid: callSid,
-            call_type: "individual",
-            direction: "inbound",
-            status: "ringing",
-            region,
-            started_at: new Date().toISOString(),
+            ...baseInsert,
+            provider: isSynthetic ? "internal_test" : "twilio",
+            call_channel: isSynthetic ? "test_session" : "pstn",
+            initiation_mechanism: isSynthetic ? "synthetic_test" : "inbound_pstn",
+            originating_service: "supabase/functions/incoming-call-forward",
+            is_test_session: isSynthetic,
           })
           .select("id")
           .maybeSingle();
         if (insertError) {
-          console.error("[incoming-call-forward] voip_calls insert failed:", insertError.message);
+          // Fallback for pre-migration schemas without extended provenance columns
+          const fallback = await supabase
+            .from("voip_calls")
+            .insert(baseInsert)
+            .select("id")
+            .maybeSingle();
+          if (fallback.error) {
+            console.error("[incoming-call-forward] voip_calls insert failed:", fallback.error.message);
+          }
+          callId = fallback.data?.id as string | undefined;
+        } else {
+          callId = inserted?.id as string | undefined;
         }
-        callId = inserted?.id as string | undefined;
       }
 
       if (!existing?.id && callId && from) {

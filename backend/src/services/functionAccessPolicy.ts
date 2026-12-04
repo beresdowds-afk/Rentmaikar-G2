@@ -155,6 +155,7 @@ classify("admin", [
   "sarekon-sync-device-imei",
   "resync-device-imei",
   "force-resync-sarekon-device",
+  "remediate-voip-call",
 ]);
 classify("owner", [
   "create-paystack-recipient",
@@ -219,6 +220,7 @@ classify("cron_or_admin", [
   "sarekon-location-worker",
   "telemetry-health-monitor",
   "training-compliance-reminders",
+  "reconcile-abandoned-calls",
 ]);
 
 classify("driver", ["driver-vehicle-command"]);

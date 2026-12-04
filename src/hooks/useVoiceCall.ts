@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { backendBridge } from '@/lib/backend-bridge';
+import { requestCallTermination } from '@/lib/telephony/callTerminationClient';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
 import { useRegion } from '@/contexts/RegionContext';
@@ -182,6 +183,16 @@ export const useVoiceCall = (userRole?: string) => {
 
   const cancelCallRequest = async (requestId: string) => {
     try {
+      const targetReq = pendingRequests.find((r) => r.id === requestId) as any;
+      const associatedCallId = targetReq?.call_id || targetReq?.voip_call_id || null;
+      if (associatedCallId) {
+        await requestCallTermination({
+          callId: associatedCallId,
+          reason: 'voice_call_request_canceled',
+          source: 'useVoiceCall.cancelCallRequest',
+        });
+      }
+
       const { error } = await supabase
         .from('voice_call_requests')
         .update({ status: 'canceled', resolved_at: new Date().toISOString() })

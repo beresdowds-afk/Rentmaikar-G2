@@ -629,7 +629,27 @@ export async function handleEdgeFunction(functionName: string, payload: any = {}
       try {
         const { handleEndVoipCall } = await import("../../backend/src/services/voipService");
         const result = await handleEndVoipCall(body, authHeader);
-        return { status: 200, data: result };
+        return { status: result.httpStatus || 200, data: result };
+      } catch (err: any) {
+        return { status: 500, data: { error: err.message } };
+      }
+    }
+
+    case "reconcile-abandoned-calls": {
+      try {
+        const { handleReconcileAbandonedCalls } = await import("../../backend/src/services/voipService");
+        const result = await handleReconcileAbandonedCalls(body);
+        return { status: 200, data: { success: true, ...result } };
+      } catch (err: any) {
+        return { status: 500, data: { error: err.message } };
+      }
+    }
+
+    case "remediate-voip-call": {
+      try {
+        const { handleRemediateStaleCall } = await import("../../backend/src/services/voipService");
+        const result = await handleRemediateStaleCall(body);
+        return { status: result.httpStatus || 200, data: result };
       } catch (err: any) {
         return { status: 500, data: { error: err.message } };
       }

@@ -21,7 +21,20 @@ import pg from "pg";
 import { Request } from "express";
 import { supabaseBackendService } from "./supabaseService";
 import { getDbPool } from "./dbPool";
-import { runEndCall, type EndCallResult } from "./endCallPolicy";
+import {
+  callLifecycleReconciler,
+  isTerminalLifecycleStatus,
+  normalizeCallLifecycleStatus,
+} from "./callLifecycleReconciler";
+import {
+  isSyntheticOrTestSessionId,
+  isValidTwilioCallSid,
+} from "./callTerminationAdapters";
+import {
+  callTerminationGateway,
+  type TerminateCallResponse,
+  type TerminationRequester,
+} from "./callTerminationGateway";
 
 // -----------------------------------------------------------------
 // Helpers
@@ -459,11 +472,24 @@ if (!region) {
           `UPDATE public.voip_calls
            SET
              call_sid = COALESCE($1, call_sid),
-             status = 'ringing',
+             status = CASE
+               WHEN status IN ('completed', 'rejected', 'canceled', 'busy', 'no-answer', 'failed', 'expired')
+                 THEN status
+               ELSE 'ringing'
+             END,
              updated_at = NOW()
            WHERE id = $2`,
           [callSid || null, callRecordId]
         );
+        await pool.query(
+          `UPDATE public.voip_calls
+           SET provider = COALESCE(provider, 'twilio'),
+               call_channel = COALESCE(call_channel, 'webrtc'),
+               initiation_mechanism = COALESCE(initiation_mechanism, 'webrtc_softphone'),
+               originating_service = COALESCE(originating_service, 'voipService.handleVoiceTwimlDial')
+           WHERE id = $1`,
+          [callRecordId]
+        ).catch(() => {});
       } else {
         const callRes = await pool.query(
           `INSERT INTO public.voip_calls (
@@ -481,7 +507,7 @@ if (!region) {
             $2,
             'individual',
             $3,
-            'in-progress',
+            'ringing',
             'outbound',
             NOW(),
             NOW(),
@@ -499,6 +525,18 @@ if (!region) {
 
         callRecordId =
           callRes.rows?.[0]?.id || null;
+
+        if (callRecordId) {
+          await pool.query(
+            `UPDATE public.voip_calls
+             SET provider = COALESCE(provider, 'twilio'),
+                 call_channel = COALESCE(call_channel, 'webrtc'),
+                 initiation_mechanism = COALESCE(initiation_mechanism, 'webrtc_softphone'),
+                 originating_service = COALESCE(originating_service, 'voipService.handleVoiceTwimlDial')
+             WHERE id = $1`,
+            [callRecordId]
+          ).catch(() => {});
+        }
       }
 
       if (callRecordId && to) {
@@ -595,51 +633,42 @@ export async function handleVoipStatusCallback(body: any): Promise<{
     return { success: true, status: messageStatus, messageSid };
   }
 
-  // Route: Call Status
-  const callStatus = String(body.CallStatus || body.callStatus || "").toLowerCase();
-  const duration = body.CallDuration || body.callDuration;
-  const to = body.To || body.to;
+  // Route: Call Status — strictly funneled through central monotonic CallLifecycleReconciler
+  const callStatus = String(
+    body.DialCallStatus || body.dialCallStatus || body.CallStatus || body.callStatus || ""
+  ).toLowerCase();
+  const duration = body.DialCallDuration || body.CallDuration || body.callDuration;
   const recordingUrl = body.RecordingUrl || body.recordingUrl;
-  const mappedStatus = statusMap[callStatus] || callStatus || "completed";
+  const sequenceNumber = body.SequenceNumber || body.sequenceNumber || null;
+  const mappedStatus = statusMap[callStatus] || normalizeCallLifecycleStatus(callStatus) || "completed";
 
-  if (callSid && pool) {
-    try {
-      const isTerminal = ["completed", "failed", "busy", "no-answer", "canceled"].includes(callStatus);
-      const durationSec = duration ? parseInt(String(duration), 10) : null;
+  if (callSid) {
+    const durationSec = duration !== undefined && duration !== null && duration !== ""
+      ? parseInt(String(duration), 10)
+      : null;
 
-      await pool.query(
-        `UPDATE public.voip_calls
-         SET status = $1,
-             ended_at = CASE WHEN $2 = true THEN NOW() ELSE ended_at END,
-             duration_seconds = COALESCE($3, duration_seconds),
-             recording_url = COALESCE($4, recording_url),
-             updated_at = NOW()
-         WHERE call_sid = $5`,
-        [mappedStatus, isTerminal, durationSec, recordingUrl || null, callSid]
-      );
+    const recon = await callLifecycleReconciler.reconcile({
+      callSid,
+      nextStatus: mappedStatus,
+      source: "twilio_status_callback",
+      durationSeconds: Number.isFinite(durationSec as number) ? durationSec : null,
+      recordingUrl: recordingUrl || null,
+      callbackSequence: sequenceNumber ? String(sequenceNumber) : null,
+      metadata: {
+        raw_twilio_status: callStatus,
+        parent_call_sid: body.ParentCallSid || null,
+      },
+    });
 
-      if (to) {
-        const participantStatus =
-          callStatus === "in-progress"
-            ? "connected"
-            : callStatus === "completed"
-            ? "disconnected"
-            : callStatus === "ringing"
-            ? "ringing"
-            : "failed";
-
-        await pool.query(
-          `UPDATE public.voip_call_participants
-           SET status = $1,
-               left_at = CASE WHEN $2 = true THEN NOW() ELSE left_at END
-           WHERE phone_number = $3
-             AND call_id IN (SELECT id FROM public.voip_calls WHERE call_sid = $4)`,
-          [participantStatus, isTerminal, to, callSid]
-        );
-      }
-    } catch (err: any) {
-      console.warn("[VoIP Status Callback] DB update error:", err.message);
+    if (!recon.ok) {
+      console.warn("[VoIP Status Callback] Reconciliation error:", recon.error);
     }
+
+    return {
+      success: recon.ok,
+      status: recon.effectiveStatus || mappedStatus,
+      callSid,
+    };
   }
 
   return { success: true, status: mappedStatus, callSid };
@@ -1087,8 +1116,30 @@ if (!region) {
         ).catch(() => {});
 
         await pool.query(
-          `UPDATE public.voip_calls SET call_sid = COALESCE(call_sid, $1), status = 'ringing' WHERE id = $2`,
+          `UPDATE public.voip_calls
+           SET call_sid = COALESCE(call_sid, $1),
+               status = CASE
+                 WHEN status IN ('completed', 'rejected', 'canceled', 'busy', 'no-answer', 'failed', 'expired')
+                   THEN status
+                 ELSE 'ringing'
+               END,
+               updated_at = NOW()
+           WHERE id = $2`,
           [sid, callRecordId]
+        ).catch(() => {});
+
+        await pool.query(
+          `UPDATE public.voip_calls
+           SET provider = COALESCE(provider, 'twilio'),
+               call_channel = COALESCE(call_channel, $2),
+               initiation_mechanism = COALESCE(initiation_mechanism, $3),
+               originating_service = COALESCE(originating_service, 'voipService.handleInitiateVoipCall')
+           WHERE id = $1`,
+          [
+            callRecordId,
+            isConference ? "conference" : "pstn",
+            isConference ? "admin_group_conference" : "admin_outbound_pstn",
+          ]
         ).catch(() => {});
       }
     } else {
@@ -1110,104 +1161,122 @@ if (!region) {
 }
 
 // -----------------------------------------------------------------
-// 8. End VoIP Call (/api/functions/end-voip-call)
+// 8. End VoIP Call (/api/functions/end-voip-call) — Routed to CallTerminationGateway
 // -----------------------------------------------------------------
+
+async function resolveTerminationRequester(
+  userToken?: string,
+  callerAuth?: { userId?: string; role?: string; roles?: string[]; isAdmin?: boolean } | null,
+): Promise<TerminationRequester> {
+  if (callerAuth?.userId) {
+    const roles = callerAuth.roles?.length
+      ? callerAuth.roles
+      : callerAuth.role
+      ? [callerAuth.role]
+      : [];
+    const isAdmin =
+      callerAuth.isAdmin === true ||
+      roles.some((r) => r === "admin" || r === "super_admin");
+    return {
+      type: isAdmin ? "admin" : roles.includes("support") ? "support" : "user",
+      userId: callerAuth.userId,
+      roles,
+      isAdmin,
+    };
+  }
+
+  const cleanToken = String(userToken || "").replace(/^Bearer\s+/i, "").trim();
+  if (!cleanToken) {
+    return { type: "user", userId: null, roles: [], isAdmin: false };
+  }
+
+  try {
+    const supabase = supabaseBackendService.getClient();
+    const {
+      data: { user },
+      error,
+    } = await supabase.auth.getUser(cleanToken);
+    if (error || !user?.id) {
+      return { type: "user", userId: null, roles: [], isAdmin: false };
+    }
+
+    const pool = getDbPool();
+    let roles: string[] = [];
+    if (pool) {
+      const roleRes = await pool.query(
+        `SELECT role FROM public.user_roles WHERE user_id = $1::uuid`,
+        [user.id],
+      ).catch(() => ({ rows: [] }));
+      roles = (roleRes.rows || []).map((r: any) => String(r.role || "").toLowerCase()).filter(Boolean);
+    }
+    const isAdmin = roles.includes("admin") || roles.includes("super_admin");
+    return {
+      type: isAdmin ? "admin" : roles.includes("support") ? "support" : "user",
+      userId: user.id,
+      roles,
+      isAdmin,
+    };
+  } catch {
+    return { type: "user", userId: null, roles: [], isAdmin: false };
+  }
+}
 
 export async function handleEndVoipCall(
   body: any,
-  userToken?: string
-): Promise<EndCallResult> {
-  const pool = getDbPool();
+  userToken?: string,
+  callerAuth?: { userId?: string; role?: string; roles?: string[]; isAdmin?: boolean } | null,
+): Promise<TerminateCallResponse> {
+  const requester = await resolveTerminationRequester(userToken, callerAuth);
+  return callTerminationGateway.terminateCall({
+    callId: body?.callId || body?.call_id || null,
+    callSid: body?.callSid || body?.call_sid || null,
+    reason: body?.reason || body?.terminationReason || body?.termination_reason || "user_requested_hangup",
+    idempotencyKey: body?.idempotencyKey || body?.idempotency_key || null,
+    claimedRegion: body?.region || null,
+    requester,
+    clientContext: body?.clientContext || body?.client_context || undefined,
+  });
+}
 
-  // Policy lives in ./endCallPolicy (mirrored in the end-voip-call edge
-  // function); only I/O adapters are defined here.
-  return runEndCall(
-    {
-      callId: body.callId || body.call_id,
-      callSid: body.callSid || body.call_sid,
-      reconcileOnly: body.reconcileOnly === true,
-    },
-    {
-      async loadRecord({ callId, callSid }) {
-        if (!pool || (!callId && !callSid)) return null;
-        const res = await pool.query(
-          `SELECT id, call_sid, call_type
-           FROM public.voip_calls
-           WHERE ($1::uuid IS NOT NULL AND id = $1)
-              OR ($2::text IS NOT NULL AND call_sid = $2)
-           ORDER BY ($1::uuid IS NOT NULL AND id = $1) DESC
-           LIMIT 1`,
-          [callId || null, callId ? null : callSid || null]
-        );
-        const row = res.rows?.[0];
-        return row
-          ? { id: row.id, callSid: row.call_sid, callType: row.call_type }
-          : null;
-      },
-      async getProviderCall(sid) {
-        const r = await twilioRequest(`/Calls/${sid}.json`, { method: "GET" });
-        return {
-          ok: r.ok,
-          status: r.status,
-          providerStatus: String(r.data?.status || ""),
-        };
-      },
-      async requestTermination(sid) {
-        const form = new URLSearchParams();
-        form.append("Status", "completed");
-        const r = await twilioRequest(`/Calls/${sid}.json`, {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: form.toString(),
-        });
-        return { ok: r.ok, status: r.status };
-      },
-      async terminateConference(callId) {
-        const lookup = await twilioRequest(
-          `/Conferences.json?FriendlyName=RentMaikar_${callId}&Status=in-progress`,
-          { method: "GET" }
-        );
-        for (const conf of lookup.data?.conferences || []) {
-          const form = new URLSearchParams();
-          form.append("Status", "completed");
-          await twilioRequest(`/Conferences/${conf.sid}.json`, {
-            method: "POST",
-            headers: { "Content-Type": "application/x-www-form-urlencoded" },
-            body: form.toString(),
-          });
-        }
-      },
-      async syncCall({ callId, callSid, status }) {
-        if (!pool) return;
-        await pool.query(
-          `UPDATE public.voip_calls
-           SET status = $1,
-               ended_at = COALESCE(ended_at, NOW()),
-               duration_seconds = COALESCE(
-                 duration_seconds,
-                 GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - COALESCE(started_at, created_at)))))::int
-               ),
-               updated_at = NOW()
-           WHERE ($2::uuid IS NOT NULL AND id = $2)
-              OR ($3::text IS NOT NULL AND call_sid = $3)`,
-          [status, callId || null, callSid || null]
-        );
-      },
-      async syncParticipants(callId) {
-        if (!pool) return;
-        await pool.query(
-          `UPDATE public.voip_call_participants
-           SET status = 'disconnected',
-               left_at = COALESCE(left_at, NOW())
-           WHERE call_id = $1`,
-          [callId]
-        );
-      },
-      warn(message, detail) {
-        console.warn(message, (detail as any)?.message ?? detail ?? "");
-      },
-    }
-  );
+export async function handleReconcileAbandonedCalls(
+  body: any,
+  callerAuth?: { userId?: string; role?: string; roles?: string[]; isAdmin?: boolean } | null,
+) {
+  const requester: TerminationRequester = callerAuth?.userId
+    ? {
+        type: callerAuth.isAdmin ? "admin" : "system",
+        userId: callerAuth.userId,
+        roles: callerAuth.roles,
+        isAdmin: callerAuth.isAdmin ?? true,
+      }
+    : { type: "cron", userId: null, isAdmin: true };
+
+  return callTerminationGateway.reconcileAbandonedCalls({
+    dryRun: body?.dryRun === true || body?.dry_run === true,
+    limit: typeof body?.limit === "number" ? body.limit : undefined,
+    thresholds: body?.thresholds,
+    requester,
+  });
+}
+
+export async function handleRemediateStaleCall(
+  body: any,
+  callerAuth?: { userId?: string; role?: string; roles?: string[]; isAdmin?: boolean } | null,
+) {
+  const requester: TerminationRequester = callerAuth?.userId
+    ? {
+        type: "admin",
+        userId: callerAuth.userId,
+        roles: callerAuth.roles,
+        isAdmin: true,
+      }
+    : { type: "system", userId: null, isAdmin: true };
+
+  return callTerminationGateway.remediatePersistentRingingRecord({
+    callId: body?.callId || body?.call_id || undefined,
+    callSid: body?.callSid || body?.call_sid || undefined,
+    requester,
+  });
 }
 // -----------------------------------------------------------------
 // 9. Authoritative VoIP provider-state verification
@@ -1272,6 +1341,20 @@ export async function handleGetVoipCallStatus(
     };
   }
 
+  // Never dispatch synthetic or malformed test SIDs (e.g. `CA_inbound_test`) to Twilio.
+  if (isSyntheticOrTestSessionId(callSid) || !isValidTwilioCallSid(callSid)) {
+    return {
+      success: true,
+      callId,
+      callSid,
+      providerStatus: 'synthetic_test_session',
+      databaseStatus,
+      active: false,
+      authoritative: true,
+      message: 'Synthetic or non-Twilio session identifier; external provider lookup skipped',
+    };
+  }
+
   let providerStatus = '';
 
   try {
@@ -1279,26 +1362,16 @@ export async function handleGetVoipCallStatus(
       method: 'GET',
     });
 
-    // The provider no longer knows this call.
+    // The provider no longer knows this call -> reconcile via central monotonic reconciler.
     if (lookup.status === 404) {
-      if (pool && (callId || callSid)) {
-        try {
-          await pool.query(
-            `UPDATE public.voip_calls
-             SET status = 'failed',
-                 ended_at = COALESCE(ended_at, NOW()),
-                 updated_at = NOW()
-             WHERE ($1::uuid IS NOT NULL AND id = $1)
-                OR ($2::text IS NOT NULL AND call_sid = $2)`,
-            [callId || null, callSid]
-          );
-        } catch (e: any) {
-          console.warn(
-            '[VoIP Status] Failed to reconcile missing provider call:',
-            e.message
-          );
-        }
-      }
+      await callLifecycleReconciler.reconcile({
+        callId,
+        callSid,
+        nextStatus: 'failed',
+        source: 'provider_status_poll',
+        terminationReason: 'provider_call_not_found',
+        metadata: { http_status: 404 },
+      });
 
       return {
         success: true,
@@ -1356,79 +1429,20 @@ export async function handleGetVoipCallStatus(
     };
   }
 
-  const terminalStatuses = new Set([
-    'completed',
-    'busy',
-    'failed',
-    'no-answer',
-    'canceled',
-  ]);
+  const normalizedProvider = normalizeCallLifecycleStatus(providerStatus);
+  const active = Boolean(normalizedProvider && !isTerminalLifecycleStatus(normalizedProvider));
 
-  const activeStatuses = new Set([
-    'queued',
-    'ringing',
-    'in-progress',
-  ]);
-
-  const active = activeStatuses.has(providerStatus);
-
-  let reconciledStatus = databaseStatus;
-
-  if (providerStatus === 'queued' || providerStatus === 'ringing') {
-    reconciledStatus = 'ringing';
-  } else if (providerStatus === 'in-progress') {
-    reconciledStatus = 'in-progress';
-  } else if (terminalStatuses.has(providerStatus)) {
-    reconciledStatus = providerStatus;
-  }
-
-  // Reconcile the local record to the provider state.
-  if (pool && (callId || callSid)) {
-    try {
-      if (terminalStatuses.has(providerStatus)) {
-        await pool.query(
-          `UPDATE public.voip_calls
-           SET status = $1,
-               ended_at = COALESCE(ended_at, NOW()),
-               updated_at = NOW()
-           WHERE ($2::uuid IS NOT NULL AND id = $2)
-              OR ($3::text IS NOT NULL AND call_sid = $3)`,
-          [
-            reconciledStatus,
-            callId || null,
-            callSid || null,
-          ]
-        );
-
-        if (callId) {
-          await pool.query(
-            `UPDATE public.voip_call_participants
-             SET status = 'disconnected',
-                 left_at = COALESCE(left_at, NOW())
-             WHERE call_id = $1`,
-            [callId]
-          ).catch(() => {});
-        }
-      } else {
-        await pool.query(
-          `UPDATE public.voip_calls
-           SET status = $1,
-               ended_at = NULL,
-               updated_at = NOW()
-           WHERE ($2::uuid IS NOT NULL AND id = $2)
-              OR ($3::text IS NOT NULL AND call_sid = $3)`,
-          [
-            reconciledStatus,
-            callId || null,
-            callSid || null,
-          ]
-        );
-      }
-    } catch (e: any) {
-      console.warn(
-        '[VoIP Status] Local reconciliation failed:',
-        e.message
-      );
+  // Reconcile strictly via monotonic CallLifecycleReconciler (NEVER clears ended_at or resurrects terminal calls).
+  if (normalizedProvider && (callId || callSid)) {
+    const recon = await callLifecycleReconciler.reconcile({
+      callId,
+      callSid,
+      nextStatus: normalizedProvider,
+      source: 'provider_status_poll',
+      metadata: { provider_status: providerStatus },
+    });
+    if (!recon.ok) {
+      console.warn('[VoIP Status] Local reconciliation failed:', recon.error);
     }
   }
 
@@ -1614,6 +1628,15 @@ if (!region) {
     }`,
   );
 
+  if (callSid) {
+    await callLifecycleReconciler.reconcile({
+      callSid,
+      nextStatus: "failed",
+      source: "twiml_hangup",
+      terminationReason: "inbound_region_unresolvable",
+    }).catch(() => {});
+  }
+
   return `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Say voice="alice">
@@ -1627,6 +1650,14 @@ if (!region) {
   if (query.stage === "agents") {
     const dialStatus = String(form.DialCallStatus || "").toLowerCase();
     if (dialStatus === "completed" || dialStatus === "answered") {
+      if (callSid) {
+        await callLifecycleReconciler.reconcile({
+          callSid,
+          nextStatus: "completed",
+          source: "twiml_hangup",
+          terminationReason: "inbound_agent_leg_completed",
+        }).catch(() => {});
+      }
       return `<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>`;
     }
     // Fall back to forwarding destination or voicemail
@@ -1640,14 +1671,35 @@ if (!region) {
 
   // Stage 1: Register call and ring online available agents in-app
   if (callSid && pool) {
+    const isSynthetic = isSyntheticOrTestSessionId(callSid);
     try {
-      await pool.query(
+      const insertRes = await pool.query(
         `INSERT INTO public.voip_calls (
           call_sid, call_type, direction, status, region, started_at, created_at, updated_at
         ) VALUES ($1, 'individual', 'inbound', 'ringing', $2, NOW(), NOW(), NOW())
-        ON CONFLICT (call_sid) DO UPDATE SET updated_at = NOW()`,
+        ON CONFLICT (call_sid) DO UPDATE SET updated_at = NOW()
+        RETURNING id`,
         [callSid, region]
       );
+      const insertedId = insertRes.rows?.[0]?.id;
+      if (insertedId) {
+        await pool.query(
+          `UPDATE public.voip_calls
+           SET provider = COALESCE(provider, $2),
+               call_channel = COALESCE(call_channel, $3),
+               initiation_mechanism = COALESCE(initiation_mechanism, $4),
+               originating_service = COALESCE(originating_service, 'voipService.handleIncomingCallForward'),
+               is_test_session = COALESCE(is_test_session, $5)
+           WHERE id = $1`,
+          [
+            insertedId,
+            isSynthetic ? "internal_test" : "twilio",
+            isSynthetic ? "test_session" : "pstn",
+            isSynthetic ? "synthetic_test" : "inbound_pstn",
+            isSynthetic,
+          ]
+        ).catch(() => {});
+      }
     } catch {}
   }
 
@@ -1718,8 +1770,8 @@ if (regionalSupportNumber) {
     Thank you for calling RentMaikar verified support.
     Please hold while we connect your call.
   </Say>
-  <Dial timeout="30">
-    <Number>${xmlEscape(regionalSupportNumber)}</Number>
+  <Dial timeout="30" action="${xmlEscape(baseUrl)}/api/functions/voip-status-callback" method="POST">
+    <Number statusCallback="${xmlEscape(baseUrl)}/api/functions/voip-status-callback" statusCallbackEvent="initiated ringing answered completed">${xmlEscape(regionalSupportNumber)}</Number>
   </Dial>
   <Say voice="alice">
     No agent is available right now. Please leave a voicemail after the tone.

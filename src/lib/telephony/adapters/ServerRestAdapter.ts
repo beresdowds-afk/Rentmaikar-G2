@@ -6,6 +6,7 @@ import {
   CallSessionStatus,
 } from "@/types/telephony";
 import { backendBridge } from "@/lib/backend-bridge";
+import { requestCallTermination } from "@/lib/telephony/callTerminationClient";
 
 /**
  * ServerRestAdapter
@@ -109,27 +110,24 @@ export class ServerRestAdapter implements ITelephonyAdapter {
     const targetSid = twilioCallSid || session?.twilio_call_sid;
 
     try {
-      const res = await backendBridge.invokeEdgeFunction<{
-        success: boolean;
-        message?: string;
-      }>("end-voip-call", {
+      const gatewayRes = await requestCallTermination({
         callId: sessionId,
         callSid: targetSid,
+        reason: "server_rest_adapter_hangup",
+        source: "ServerRestAdapter.endCall",
       });
 
-      const success = res.data?.success === true;
-
-      if (!success) {
+      if (!gatewayRes.terminated) {
         console.warn(
-          "[ServerRestAdapter] Backend did not confirm call termination:",
-          res.data?.message
+          "[ServerRestAdapter] CallTerminationGateway did not confirm call termination:",
+          gatewayRes.error || gatewayRes.message
         );
 
         return false;
       }
 
       if (session) {
-        session.status = "completed";
+        session.status = (gatewayRes.status as CallSessionStatus) || "completed";
         session.ended_at =
           new Date().toISOString();
 

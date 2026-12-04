@@ -1,25 +1,28 @@
 import { useState, useEffect, useCallback } from 'react';
 import { backendBridge } from '@/lib/backend-bridge';
+import { requestCallTermination } from '@/lib/telephony/callTerminationClient';
 import { supabase } from '@/integrations/supabase/client';
 import { useToast } from '@/hooks/use-toast';
 import type { VoIPCall, VoIPCallParticipant, VoIPCallGroup, VoIPGroupMember, CallRegion, CallType } from '@/types/voip';
 
 const ACTIVE_CALL_STATUSES = new Set([
   'pending',
+  'queued',
   'ringing',
   'in-progress',
 ]);
 
 const TERMINAL_CALL_STATUSES = new Set([
   'completed',
-  'failed',
+  'rejected',
+  'canceled',
   'busy',
   'no-answer',
-  'canceled',
+  'failed',
+  'expired',
 ]);
 
 const isActiveCallRecord = (call: VoIPCall): boolean => {
-  if (!call.call_sid) return false;
   if (call.ended_at) return false;
 
   return ACTIVE_CALL_STATUSES.has(call.status);
@@ -298,67 +301,66 @@ export const useVoIPCalls = () => {
   };
 
   const endCall = async (callId: string): Promise<boolean> => {
-  try {
-    const call = calls.find((item) => item.id === callId);
+    try {
+      const call = calls.find((item) => item.id === callId);
 
-        const bridgeRes = await backendBridge.invokeEdgeFunction(
-      'end-voip-call',
-      {
+      const gatewayRes = await requestCallTermination({
         callId,
         callSid: call?.call_sid ?? undefined,
-      },
-      {
-        method: 'POST',
-        timeoutMs: 15000,
-        skipRetry: true,
+        reason: 'user_requested_hangup',
+        source: 'useVoIPCalls.endCall',
+      });
+
+      if (gatewayRes.outcome === 'termination_pending' || gatewayRes.outcome === 'termination_requested') {
+        toast({
+          title: 'Ending Call',
+          description: 'Termination requested and awaiting final provider confirmation.',
+        });
+        await fetchCalls();
+        return false;
       }
-    );
 
-    if (bridgeRes.error) {
-      throw bridgeRes.error;
+      // Termination is confirmed ONLY when CallTerminationGateway confirms termination.
+      if (!gatewayRes.terminated) {
+        throw new Error(
+          gatewayRes.error ||
+            gatewayRes.message ||
+            'CallTerminationGateway could not confirm call termination',
+        );
+      }
+
+      toast({
+        title: 'Call Ended',
+        description:
+          gatewayRes.outcome === 'not_applicable_test_session'
+            ? 'Test call record closed internally.'
+            : 'The call has been terminated.',
+      });
+
+      try {
+        window.dispatchEvent(
+          new CustomEvent('comms_activity_update', {
+            detail: { type: 'voip_call', action: 'ended', callId },
+          }),
+        );
+      } catch {
+        /* ignore */
+      }
+
+      setActiveCall(null);
+      await fetchCalls();
+
+      return true;
+    } catch (error: any) {
+      toast({
+        title: 'Error',
+        description: error.message || 'Failed to end call',
+        variant: 'destructive',
+      });
+
+      return false;
     }
-
-    const data = bridgeRes.data;
-
-    // Termination is successful ONLY when the authoritative server
-    // explicitly confirms success:true.
-    if (!data?.success) {
-      throw new Error(
-        data?.message ||
-          data?.error ||
-          'The provider did not confirm call termination'
-      );
-    }
-
-    toast({
-      title: 'Call Ended',
-      description: 'The call has been terminated.',
-    });
-
-    try {
-      window.dispatchEvent(
-        new CustomEvent('comms_activity_update', {
-          detail: { type: 'voip_call', action: 'ended', callId },
-        })
-      );
-    } catch {
-      /* ignore */
-    }
-
-    setActiveCall(null);
-    await fetchCalls();
-
-    return true;
-  } catch (error: any) {
-    toast({
-      title: 'Error',
-      description: error.message || 'Failed to end call',
-      variant: 'destructive',
-    });
-
-    return false;
-  }
-};
+  };
   const createGroup = async (
     name: string,
     description: string,

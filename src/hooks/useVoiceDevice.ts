@@ -3,6 +3,10 @@ import { Call, Device } from "@twilio/voice-sdk";
 import { supabase } from "@/integrations/supabase/client";
 import { backendBridge } from "@/lib/backend-bridge";
 import {
+  requestCallTermination,
+  requestCallTerminationKeepalive,
+} from "@/lib/telephony/callTerminationClient";
+import {
   AudioOutputRoute,
   ensureMediaPermissions,
   getMicPermissionState,
@@ -91,7 +95,12 @@ interface UseVoiceDeviceResult {
   initialize: () => Promise<boolean>;
   /** `support`, a `+E.164` number, or `client:user_<uuid>`. */
   startCall: (to: string, params?: Record<string, string>) => Promise<boolean>;
-  hangUp: (reconcile?: boolean) => Promise<void>;
+  /**
+   * Disconnects local WebRTC media and routes authoritative termination through
+   * CallTerminationGateway. Returns true ONLY when the gateway confirms
+   * termination (never solely from local SDK disconnect).
+   */
+  hangUp: (reconcile?: boolean) => Promise<boolean>;
   toggleMute: () => void;
   setMuted: (muted: boolean) => void;
   toggleSpeakerphone: () => Promise<void>;
@@ -118,6 +127,7 @@ export function useVoiceDevice(): UseVoiceDeviceResult {
   const deviceRef = useRef<Device | null>(null);
   const callRef = useRef<Call | null>(null);
   const callSidRef = useRef<string | null>(null);
+  const callIdRef = useRef<string | null>(null);
   const prefsRef = useRef<AudioPreferences>(DEFAULT_AUDIO_PREFERENCES);
   const routeRef = useRef<AudioOutputRoute>("default");
   const previousRouteRef = useRef<AudioOutputRoute | null>(null);
@@ -351,11 +361,13 @@ if (answeredSid) {
 
       setStatus("connecting");
       setError(null);
+      callIdRef.current = params?.SessionId || params?.sessionId || params?.callId || null;
       try {
         const call = await deviceRef.current.connect({ params: { To: to, ...(params ?? {}) } });
         attachCall(call);
         return true;
       } catch (e) {
+        callIdRef.current = null;
         setError(e instanceof Error ? e.message : "Could not place the call.");
         setStatus("ready");
         logAudioEvent("call", "Outbound call failed", { level: "error" });
@@ -365,36 +377,51 @@ if (answeredSid) {
     [applyAudio, attachCall, initialize],
   );
 
-    const hangUp = useCallback(async (_reconcile = false) => {
-  const call = callRef.current;
-  const sid = callSidRef.current;
-  try {
-    call?.disconnect();
-  } catch {
-    // The browser call was already disconnected.
-  }
-  callRef.current = null;
-  callSidRef.current = null;
-  if (incomingCall) {
-    try {
-      incomingCall.reject();
-    } catch {
-      // Incoming call was already gone.
-    }
-    setIncomingCall(null);
-  }
-  setStatus(deviceRef.current ? "ready" : "idle");
-  setDiagnosticsCallId(null);
-  logAudioEvent("call", "Local Twilio SDK call cleanup completed");
+  const hangUp = useCallback(
+    async (_reconcile = false): Promise<boolean> => {
+      const call = callRef.current;
+      const sid = callSidRef.current;
+      const internalCallId = callIdRef.current;
+      try {
+        call?.disconnect();
+      } catch {
+        // The browser call was already disconnected.
+      }
+      callRef.current = null;
+      callSidRef.current = null;
+      callIdRef.current = null;
+      if (incomingCall) {
+        try {
+          incomingCall.reject();
+        } catch {
+          // Incoming call was already gone.
+        }
+        setIncomingCall(null);
+      }
+      setStatus(deviceRef.current ? "ready" : "idle");
+      setDiagnosticsCallId(null);
+      logAudioEvent("call", "Local Twilio SDK call disconnect executed; awaiting gateway confirmation");
 
-  if (sid) {
-    try {
-      await backendBridge.invokeEdgeFunction("end-voip-call", { callSid: sid });
-    } catch (err) {
-      console.warn("[VoIP] Failed authoritative end-voip-call on hangUp:", err);
-    }
-  }
-}, [incomingCall]);
+      if (!sid && !internalCallId) {
+        return false;
+      }
+
+      const gatewayRes = await requestCallTermination({
+        callId: internalCallId,
+        callSid: sid,
+        reason: "webrtc_user_hangup",
+        source: "useVoiceDevice.hangUp",
+        localDisconnected: true,
+      });
+
+      if (!gatewayRes.terminated) {
+        console.warn("[VoIP] CallTerminationGateway did not confirm WebRTC hangUp:", gatewayRes);
+      }
+
+      return gatewayRes.terminated;
+    },
+    [incomingCall],
+  );
 
   const setMuted = useCallback((muted: boolean) => {
     const call = callRef.current;
@@ -444,8 +471,9 @@ if (answeredSid) {
     })();
   }, [incomingCall]);
 
-    const rejectIncoming = useCallback(async () => {
+  const rejectIncoming = useCallback(async () => {
     const callSid = callSidRef.current;
+    const internalCallId = callIdRef.current;
     const call = callRef.current ?? incomingCall;
 
     try {
@@ -454,22 +482,23 @@ if (answeredSid) {
       // Incoming call was already gone.
     }
 
-    if (callSid) {
-      try {
-        const bridgeRes = await backendBridge.invokeEdgeFunction("end-voip-call", {
-          callSid,
-        });
+    if (callSid || internalCallId) {
+      const gatewayRes = await requestCallTermination({
+        callId: internalCallId,
+        callSid,
+        reason: "incoming_call_rejected",
+        source: "useVoiceDevice.rejectIncoming",
+        localDisconnected: true,
+      });
 
-        if (bridgeRes.error) {
-          console.error("[VoIP] Failed to reconcile rejected call:", bridgeRes.error);
-        }
-      } catch (error) {
-        console.error("[VoIP] Error reconciling rejected call:", error);
+      if (!gatewayRes.terminated) {
+        console.warn("[VoIP] Gateway did not confirm rejected incoming call:", gatewayRes);
       }
     }
 
     callRef.current = null;
     callSidRef.current = null;
+    callIdRef.current = null;
     setIncomingCall(null);
     setStatus(deviceRef.current ? "ready" : "idle");
     setDiagnosticsCallId(null);
@@ -579,37 +608,73 @@ if (answeredSid) {
     return () => window.clearInterval(timer);
   }, [status]);
 
+  // Browser close / tab unload guard: route keepalive termination to CallTerminationGateway
+  // so active WebRTC calls are never silently orphaned.
   useEffect(() => {
-  return () => {
-    // Teardown must never throw: an error here happens during React's commit
-    // phase and would tear down the whole dashboard, so the sibling feature
-    // the user just clicked (e.g. the Unified Inbox) would never render.
-    try {
-      callRef.current?.disconnect();
-    } catch {
-      /* the call was already gone */
-    }
+    if (typeof window === "undefined") return;
+    const handlePageHide = () => {
+      const sid = callSidRef.current;
+      const internalCallId = callIdRef.current;
+      if (sid || internalCallId) {
+        requestCallTerminationKeepalive({
+          callId: internalCallId,
+          callSid: sid,
+          reason: "browser_unload_disconnect",
+          source: "useVoiceDevice.pagehide",
+        });
+      }
+    };
+    window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("beforeunload", handlePageHide);
+    return () => {
+      window.removeEventListener("pagehide", handlePageHide);
+      window.removeEventListener("beforeunload", handlePageHide);
+    };
+  }, []);
 
-    try {
-      deviceRef.current?.destroy();
-    } catch {
-      /* the device was already destroyed or never registered */
-    }
+  useEffect(() => {
+    return () => {
+      const sid = callSidRef.current;
+      const internalCallId = callIdRef.current;
 
-    deviceRef.current = null;
-    callRef.current = null;
-    callSidRef.current = null;
+      // Teardown must never throw: an error here happens during React's commit
+      // phase and would tear down the whole dashboard.
+      try {
+        callRef.current?.disconnect();
+      } catch {
+        /* the call was already gone */
+      }
 
-    try {
-      void supabase.rpc("voip_set_presence", {
-        _status: "offline",
-        _region: "All",
-      });
-    } catch {
-      /* presence is best-effort */
-    }
-  };
-}, []);
+      if (sid || internalCallId) {
+        requestCallTerminationKeepalive({
+          callId: internalCallId,
+          callSid: sid,
+          reason: "component_unmount_disconnect",
+          source: "useVoiceDevice.unmount",
+        });
+      }
+
+      try {
+        deviceRef.current?.destroy();
+      } catch {
+        /* the device was already destroyed or never registered */
+      }
+
+      deviceRef.current = null;
+      callRef.current = null;
+      callSidRef.current = null;
+      callIdRef.current = null;
+
+      try {
+        void supabase.rpc("voip_set_presence", {
+          _status: "offline",
+          _region: "All",
+        });
+      } catch {
+        /* presence is best-effort */
+      }
+    };
+  }, []);
 
  
   return {

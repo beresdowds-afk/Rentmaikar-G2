@@ -45,20 +45,35 @@ async function ensureCall(supabase: Supa, callSid: string, region: string, from:
     ? await supabase.from("profiles").select("user_id, full_name").eq("phone", from).maybeSingle()
     : { data: null };
 
+  const baseInsert = {
+    call_sid: callSid,
+    call_type: "individual",
+    direction: "inbound",
+    status: "ringing",
+    region,
+    receiver_id: profile?.user_id ?? null,
+    started_at: new Date().toISOString(),
+  };
   const { data: inserted, error } = await supabase
     .from("voip_calls")
     .insert({
-      call_sid: callSid,
-      call_type: "individual",
-      direction: "inbound",
-      status: "ringing",
-      region,
-      receiver_id: profile?.user_id ?? null,
-      started_at: new Date().toISOString(),
+      ...baseInsert,
+      provider: "twilio",
+      call_channel: "ivr",
+      initiation_mechanism: "ivr_inbound_case",
+      originating_service: "supabase/functions/voice-ivr-case",
     })
     .select("id, case_id")
     .maybeSingle();
-  if (error) console.error("[voice-ivr-case] call insert failed:", error.message);
+  if (error) {
+    const fallback = await supabase
+      .from("voip_calls")
+      .insert(baseInsert)
+      .select("id, case_id")
+      .maybeSingle();
+    if (fallback.error) console.error("[voice-ivr-case] call insert failed:", fallback.error.message);
+    return fallback.data ?? null;
+  }
   return inserted ?? null;
 }
 
@@ -151,8 +166,9 @@ serve(async (req: Request): Promise<Response> => {
       return xml(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Say voice="alice">${spoken} Please leave your message after the tone, then hang up.</Say>
-  <Record maxLength="120" playBeep="true" />
+  <Record maxLength="120" playBeep="true" action="${base}/functions/v1/voip-status-callback" method="POST" />
   <Say voice="alice">Thank you. A support agent will follow up. Goodbye.</Say>
+  <Hangup/>
 </Response>`);
     }
 

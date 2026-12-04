@@ -1,226 +1,207 @@
-// PORTABLE MODULE - no imports, no runtime-specific APIs.
-// Identical copies live at:
-//   backend/src/services/endCallPolicy.ts
-//   supabase/functions/_shared/end-call-policy.ts
-// A vitest parity test (src/test/endCallPolicy.test.ts) fails if they diverge.
-//
-// Contract (returned by both the Node backend and the end-voip-call edge
-// function; HTTP status is always 200 for policy outcomes):
-//   { success: boolean, message: string, callId?: string, status?: string }
-// success=true  : call confirmed terminal, already terminal, Twilio 404
-//                 (reconciled as failed), or reconcileOnly with a live call.
-// success=false : no SID, lookup failure, no status, termination rejected,
-//                 confirmation failure / non-terminal, local sync failure.
+/**
+ * Legacy compatibility facade over `CallTerminationGateway`.
+ *
+ * Previously this file held an independent Twilio hangup routine. To enforce a
+ * single authoritative termination gateway across Rentmaikar, all termination
+ * logic now lives in `callTerminationGateway.ts`, `callTerminationAdapters.ts`,
+ * and `callLifecycleReconciler.ts`.
+ *
+ * Any remaining caller importing `runEndCall` or `TERMINAL_CALL_STATUSES`
+ * routes through the canonical gateway rules without duplicating logic.
+ */
 
-export interface EndCallResult {
-  success: boolean;
-  message: string;
-  callId?: string;
-  status?: string;
-}
+import {
+  TERMINAL_CALL_STATUSES as CANONICAL_TERMINAL_CALL_STATUSES,
+  isTerminalLifecycleStatus,
+  type TerminalCallStatus,
+} from "./callLifecycleReconciler";
+import {
+  isSyntheticOrTestSessionId,
+  isValidTwilioCallSid,
+  TestSessionTerminationAdapter,
+  TwilioPstnTerminationAdapter,
+  type CallProvenanceRecord,
+  type TwilioHttpClient,
+} from "./callTerminationAdapters";
 
-export interface EndCallRecord {
-  id: string;
-  callSid?: string | null;
-  callType?: string | null;
-}
+export const TERMINAL_CALL_STATUSES = CANONICAL_TERMINAL_CALL_STATUSES;
+export { isTerminalLifecycleStatus };
 
 export interface EndCallInput {
   callId?: string;
   callSid?: string;
-  reconcileOnly?: boolean;
-}
-
-export interface ProviderLookup {
-  ok: boolean;
-  status: number;
-  providerStatus?: string;
-}
-
-export interface LocalSync {
-  callId?: string;
-  callSid: string;
-  status: string;
+  reason?: string;
 }
 
 export interface EndCallDeps {
-  loadRecord(input: { callId?: string; callSid?: string }): Promise<EndCallRecord | null>;
-  getProviderCall(sid: string): Promise<ProviderLookup>;
-  requestTermination(sid: string): Promise<{ ok: boolean; status: number }>;
-  terminateConference(callId: string): Promise<void>;
-  /** Updates voip_calls (status, ended_at, duration). Must throw on failure. */
-  syncCall(update: LocalSync): Promise<void>;
-  /** Best-effort update of voip_call_participants. Must not be required. */
-  syncParticipants(callId: string): Promise<void>;
-  warn(message: string, detail?: unknown): void;
+  findCall: (
+    callId?: string,
+    callSid?: string,
+  ) => Promise<{
+    id: string;
+    call_sid?: string | null;
+    status?: string | null;
+    region?: string | null;
+    direction?: string | null;
+    provider?: string | null;
+    call_channel?: string | null;
+    initiation_mechanism?: string | null;
+    originating_service?: string | null;
+    is_test_session?: boolean | null;
+  } | null>;
+  twilioGet: (sid: string) => Promise<{ ok: boolean; status: number; data: any }>;
+  twilioPost: (
+    sid: string,
+    body: URLSearchParams,
+  ) => Promise<{ ok: boolean; status: number; data: any }>;
+  markLocalTerminal: (callId: string, status: string, endedAt: string) => Promise<void>;
 }
 
-export const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
-  "completed",
-  "busy",
-  "failed",
-  "no-answer",
-  "canceled",
-]);
-
-export function mapProviderStatus(status: string): string {
-  if (status === "queued" || status === "ringing") return "ringing";
-  if (status === "in-progress") return "in-progress";
-  if (TERMINAL_STATUSES.has(status)) return status;
-  return "in-progress";
+export interface EndCallResult {
+  success: boolean;
+  terminated: boolean;
+  outcome?: string;
+  status?: string;
+  httpStatus: number;
+  callId?: string;
+  callSid?: string;
+  twilioStatus?: string;
+  providerStatus?: string;
+  databaseUpdated?: boolean;
+  message?: string;
+  error?: string;
 }
 
+/**
+ * Compatibility adapter that routes `runEndCall` through the canonical
+ * `TwilioPstnTerminationAdapter` / `TestSessionTerminationAdapter` rules so no
+ * caller can bypass synthetic-SID protection or monotonic lifecycle rules.
+ */
 export async function runEndCall(
   input: EndCallInput,
-  deps: EndCallDeps
+  deps: EndCallDeps,
 ): Promise<EndCallResult> {
-  let record: EndCallRecord | null = null;
-  try {
-    record = await deps.loadRecord({ callId: input.callId, callSid: input.callSid });
-  } catch (e) {
-    deps.warn("[End Call] Failed to load call record", e);
-  }
-
+  const record = await deps.findCall(input.callId, input.callSid);
   const callId = record?.id || input.callId;
-  const targetSid = input.callSid || record?.callSid || undefined;
+  const callSid = record?.call_sid || input.callSid || null;
 
-  if (!targetSid) {
+  if (!record && !callSid) {
     return {
       success: false,
-      message: "No authoritative Twilio Call SID is available for this call",
+      terminated: false,
+      outcome: "not_found",
+      httpStatus: 404,
       callId,
+      error: "Call record not found",
     };
   }
 
-  const syncAll = async (status: string): Promise<void> => {
-    await deps.syncCall({ callId, callSid: targetSid, status: mapProviderStatus(status) });
-    if (callId) {
-      try {
-        await deps.syncParticipants(callId);
-      } catch (e) {
-        deps.warn("[End Call] Failed to update participants", e);
-      }
-    }
+  if (record && isTerminalLifecycleStatus(record.status)) {
+    return {
+      success: true,
+      terminated: true,
+      outcome: "already_terminated",
+      status: record.status ?? undefined,
+      httpStatus: 200,
+      callId: record.id,
+      callSid: callSid ?? undefined,
+      databaseUpdated: false,
+      message: `Call is already in terminal state '${record.status}'`,
+    };
+  }
+
+  const provenance: CallProvenanceRecord = {
+    internalCallId: callId ?? null,
+    providerSessionId: callSid,
+    provider:
+      record?.is_test_session || isSyntheticOrTestSessionId(callSid)
+        ? "internal_test"
+        : isValidTwilioCallSid(callSid)
+        ? "twilio"
+        : "unknown",
+    callChannel:
+      record?.is_test_session || isSyntheticOrTestSessionId(callSid)
+        ? "test_session"
+        : "pstn",
+    direction: record?.direction || "unknown",
+    region: record?.region || "unknown",
+    initiationMechanism: record?.initiation_mechanism || "unknown",
+    originatingService: record?.originating_service || "unknown",
+    currentStatus: record?.status || "unknown",
+    parentCallSid: null,
+    isTestSession: Boolean(record?.is_test_session || isSyntheticOrTestSessionId(callSid)),
+    initiatedBy: null,
+    receiverId: null,
+    answeredBy: null,
+    startedAt: null,
+    createdAt: null,
+    updatedAt: null,
+    endedAt: null,
   };
 
-  // 1. Verify authoritative provider state first.
-  let providerStatus: string;
-  try {
-    const lookup = await deps.getProviderCall(targetSid);
-
-    if (lookup.status === 404) {
-      try {
-        await deps.syncCall({ callId, callSid: targetSid, status: "failed" });
-      } catch (e) {
-        deps.warn("[End Call] Failed to reconcile missing Twilio call", e);
-      }
-      return {
-        success: true,
-        message: "Twilio call no longer exists; local call record reconciled",
-        callId,
-        status: "failed",
-      };
-    }
-
-    if (!lookup.ok) {
-      return {
-        success: false,
-        message: `Unable to verify Twilio call state (HTTP ${lookup.status})`,
-        callId,
-      };
-    }
-
-    providerStatus = String(lookup.providerStatus || "").toLowerCase();
-    if (!providerStatus) {
-      return { success: false, message: "Twilio returned no call status", callId };
-    }
-  } catch (e) {
-    deps.warn("[End Call] Twilio state lookup error", e);
-    return { success: false, message: "Unable to verify the call with Twilio", callId };
-  }
-
-  // 2. Already terminal: synchronize, do not request termination again.
-  if (TERMINAL_STATUSES.has(providerStatus)) {
-    try {
-      await syncAll(providerStatus);
-    } catch (e) {
-      deps.warn("[End Call] Failed to synchronize terminal call state", e);
+  if (provenance.isTestSession || !isValidTwilioCallSid(callSid)) {
+    const testAdapter = new TestSessionTerminationAdapter();
+    const res = await testAdapter.terminate(provenance, {
+      reason: input.reason || "user_requested_hangup",
+      targetTerminalStatus: "expired",
+    });
+    if (callId && res.resolvedTerminalStatus) {
+      await deps.markLocalTerminal(callId, res.resolvedTerminalStatus, new Date().toISOString());
     }
     return {
       success: true,
-      message: `Call already ended at Twilio with status: ${providerStatus}`,
+      terminated: true,
+      outcome: res.outcome,
+      status: res.resolvedTerminalStatus ?? "expired",
+      httpStatus: 200,
       callId,
-      status: providerStatus,
+      callSid: callSid ?? undefined,
+      providerStatus: res.providerStatus ?? undefined,
+      databaseUpdated: Boolean(callId),
+      message: res.message,
     };
   }
 
-  // 3. Reconcile-only never terminates a live provider call.
-  if (input.reconcileOnly === true) {
-    return {
-      success: true,
-      message: `Call is still active at Twilio with status: ${providerStatus}`,
+  const twilioClient: TwilioHttpClient = async (path, init) => {
+    const match = path.match(/^\/Calls\/([^/]+)\.json$/);
+    if (!match) {
+      return { ok: true, status: 200, data: { calls: [] } };
+    }
+    const sid = match[1];
+    if ((init?.method || "GET").toUpperCase() === "POST") {
+      const params = new URLSearchParams(String(init?.body || ""));
+      return deps.twilioPost(sid, params);
+    }
+    return deps.twilioGet(sid);
+  };
+
+  const adapter = new TwilioPstnTerminationAdapter(twilioClient);
+  const res = await adapter.terminate(provenance, {
+    reason: input.reason || "user_requested_hangup",
+  });
+
+  let databaseUpdated = false;
+  if (callId && res.confirmed && res.resolvedTerminalStatus) {
+    await deps.markLocalTerminal(
       callId,
-      status: mapProviderStatus(providerStatus),
-    };
+      res.resolvedTerminalStatus as TerminalCallStatus,
+      new Date().toISOString(),
+    );
+    databaseUpdated = true;
   }
 
-  // 4. Live: request termination, then confirm before mutating local state.
-  try {
-    const termination = await deps.requestTermination(targetSid);
-    if (!termination.ok) {
-      deps.warn(`[End Call] Twilio termination rejected: HTTP ${termination.status}`);
-      return {
-        success: false,
-        message: `Twilio rejected call termination (HTTP ${termination.status})`,
-        callId,
-      };
-    }
-
-    if (callId && record?.callType === "group") {
-      try {
-        await deps.terminateConference(callId);
-      } catch (e) {
-        deps.warn("[End Call] Conference termination warning", e);
-      }
-    }
-
-    const confirmation = await deps.getProviderCall(targetSid);
-    if (!confirmation.ok) {
-      return {
-        success: false,
-        message: `Call termination was requested, but Twilio state could not be confirmed (HTTP ${confirmation.status})`,
-        callId,
-      };
-    }
-
-    const confirmedStatus = String(confirmation.providerStatus || "").toLowerCase();
-    if (!TERMINAL_STATUSES.has(confirmedStatus)) {
-      return {
-        success: false,
-        message: `Twilio has not confirmed call termination; current status: ${confirmedStatus || "unknown"}`,
-        callId,
-      };
-    }
-
-    try {
-      await syncAll(confirmedStatus);
-    } catch (e) {
-      deps.warn("[End Call] Failed to update local terminal state", e);
-      return {
-        success: false,
-        message: "Twilio ended the call, but local state synchronization failed",
-        callId,
-      };
-    }
-
-    return {
-      success: true,
-      message: `Call ended successfully; Twilio confirmed status: ${confirmedStatus}`,
-      callId,
-      status: confirmedStatus,
-    };
-  } catch (e) {
-    deps.warn("[End Call] Twilio REST API termination error", e);
-    return { success: false, message: "Unable to terminate the call with Twilio", callId };
-  }
+  return {
+    success: res.confirmed || res.outcome === "termination_pending",
+    terminated: res.confirmed,
+    outcome: res.outcome,
+    status: res.resolvedTerminalStatus ?? undefined,
+    httpStatus: res.confirmed ? 200 : res.outcome === "verification_unknown" ? 503 : 502,
+    callId,
+    callSid: callSid ?? undefined,
+    twilioStatus: res.providerStatus ?? undefined,
+    providerStatus: res.providerStatus ?? undefined,
+    databaseUpdated,
+    message: res.message,
+    error: res.confirmed ? undefined : res.message,
+  };
 }
